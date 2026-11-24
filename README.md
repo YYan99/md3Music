@@ -1,3 +1,4 @@
+[下载 macOS 测试版](https://github.com/YYan99/md3Music/releases/tag/macos-v0.1.0-beta.1)
 # MD3Music
 
 <div align="center">
