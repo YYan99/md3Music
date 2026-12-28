@@ -1,10 +1,14 @@
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
+
+import '../../widgets/app_empty_state.dart';
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/build_flags.dart';
+import '../../core/glass/glass_mode.dart';
+import '../../core/glass/glass_style.dart';
 import '../../core/layout/adaptive_navigator.dart';
 import '../../core/remote/tv_scroll_region.dart';
 import '../../core/theme/app_dimens.dart';
@@ -18,7 +22,11 @@ import '../../providers/player_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
 import '../../services/kugou_api/kugou_models.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_sheet.dart';
+import '../../widgets/glass/glass_top_mask.dart';
 import '../../widgets/m3e_sort_sheet.dart';
+import '../../widgets/m3e_shape_clip.dart';
 import '../../widgets/song_list_item.dart';
 import '../album/album_detail_page.dart';
 import '../player/mv_player_page.dart';
@@ -26,9 +34,11 @@ import '../player/secondary_mini_player.dart';
 import 'artist_media_grid.dart';
 import 'artist_album_list_builder.dart';
 import 'artist_photo_banner.dart';
+import 'artist_song_pager.dart';
 import 'artist_photo_header.dart';
 import 'artist_scroll_gate.dart';
 import 'artist_song_list_builder.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 
 class ArtistDetailPage extends StatefulWidget {
   final String artistId;
@@ -72,7 +82,10 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
   int _fetchToken = 0;
 
   List<Song> _songs = [];
+  /// 整页闸门：歌手详情与歌曲第一页都回来才结束（期间整页转圈）。
   bool _isLoading = true;
+  /// 歌曲区闸门：第一页歌曲回来即关（列表渐进渲染，不再等全量分页）。
+  bool _songsLoading = true;
   String? _error;
   bool _isFollowing = false;
   bool _isFollowLoading = false;
@@ -435,35 +448,109 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
 
     setState(() {
       _isLoading = true;
+      _songsLoading = true;
       _error = null;
     });
 
-    try {
-      final api = KugouApiClient();
-      final artistId = widget.artistId;
-      final artistName = widget.artistName;
-      final currentSort = _artistSongSort;
+    final api = KugouApiClient();
+    final artistId = widget.artistId;
+    final artistName = widget.artistName;
+    final currentSort = _artistSongSort;
 
-      // 并行获取歌手详情和第一页歌曲
-      const batchSize = 500;
-      const maxPages = 100;
-      final detailFuture = api.getArtistDetail(artistId);
-      final firstPageFuture = api.getArtistAudios(
+    // 渐进式加载（对齐 EchoMusic PagedSongLoader）：
+    // 歌手详情与歌曲第一页并行——第一页回来即渲染列表，剩余页并发补页。
+    // 详情只富化 header 字段（简介/头像/专辑数/关注态），失败不阻断歌曲渲染。
+    final detailFuture = api.getArtistDetail(artistId);
+    // late：onComplete 闭包内引用自身（闭包执行时已赋值）
+    late final ArtistSongPager<KugouSongDetail> pager;
+    pager = ArtistSongPager<KugouSongDetail>(
+      // 新版 /artist/audios/new（每条带 authors，合唱曲的多歌手署名更准）：
+      // 上游 pagesize 上限 100，超过直接报 20010，故不能沿用默认的 500。
+      pageSize: 100,
+      fetch: (page, pagesize) async {
+        final res = await api.getArtistAudiosNew(
+          id: artistId,
+          page: page,
+          pageSize: pagesize,
+          sort: currentSort,
+        );
+        return (
+          items: res?.songs ?? const <KugouSongDetail>[],
+          total: res?.total ?? 0,
+        );
+      },
+      dedupeKey: (s) => s.hash,
+      isCurrent: () => mounted && token == _fetchToken,
+      onBatch: (items, page) {
+        // 后台批次到达：增量上屏（token 已在 pager 侧校验）
+        _applySongs(items);
+      },
+      onComplete: () {
+        if (!mounted || token != _fetchToken) return;
+        // 全量完成：接口明显不足时用搜索补充（旧口径）
+        final expectedTotal = pager.total;
+        final all = pager.items;
+        if (all.isEmpty ||
+            (expectedTotal > 0 &&
+                all.length < expectedTotal &&
+                all.length < 30)) {
+          _supplementBySearch(
+            api,
+            artistId,
+            artistName,
+            all,
+            isCurrent: () => mounted && token == _fetchToken,
+          );
+        }
+      },
+      onError: (e) {
+        // 已渲染部分保留；首屏失败走 failed 分支不进这里提示
+        if (_songs.isNotEmpty) {
+          showToast('歌曲列表部分加载失败', long: true);
+        }
+      },
+    );
+
+    await pager.loadFirstPage();
+    if (!mounted || token != _fetchToken) return;
+
+    if (pager.failed) {
+      setState(() {
+        _error = '获取歌手歌曲失败';
+        _isLoading = false;
+        _songsLoading = false;
+      });
+      return;
+    }
+
+    if (pager.items.isEmpty) {
+      // 第一页为空：搜索兜底（与旧口径一致）
+      await _supplementBySearch(
+        api,
         artistId,
-        page: 1,
-        pagesize: batchSize,
-        sort: currentSort,
-        noCache: true,
+        artistName,
+        pager.items,
+        isCurrent: () => mounted && token == _fetchToken,
       );
-
-      final initial = await Future.wait([detailFuture, firstPageFuture]);
       if (!mounted || token != _fetchToken) return;
+      setState(() {
+        _isLoading = false;
+        _songsLoading = false;
+      });
+    } else {
+      // 首屏渲染：第一页已由 pager 的 onBatch 回调上屏，这里只开闸门
+      setState(() {
+        _isLoading = false;
+        _songsLoading = false;
+      });
+      // 后台并发补页（不 await：失败已由 pager 收敛为部分列表）
+      pager.loadRemaining();
+    }
 
-      final detail = initial[0] as KugouArtistDetail?;
-      final firstPage = initial[1] as KugouArtistAudios?;
-
-      // 获取歌手简介与头像（头像用于无写真时的 banner 兜底）
-      if (detail != null) {
+    // 详情富化：不阻塞歌曲渲染，到达即更新 header
+    detailFuture.then((detail) {
+      if (!mounted || token != _fetchToken || detail == null) return;
+      setState(() {
         if (detail.description != null &&
             detail.description!.isNotEmpty) {
           _description = detail.description;
@@ -478,80 +565,57 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
         if (detail.hasFollowStatus) {
           _isFollowing = detail.isFollowed;
         }
-      }
-
-      // 一次性拉取全部歌曲
-      final allSongs = <KugouSongDetail>[];
-      if (firstPage != null && firstPage.songs.isNotEmpty) {
-        allSongs.addAll(firstPage.songs);
-        final total = firstPage.total;
-        final targetTotal = (total > 0) ? total : 999999;
-
-        int currentPage = 2;
-        while (allSongs.length < targetTotal && currentPage <= maxPages) {
-          if (!mounted || token != _fetchToken) return;
-          final pageResult = await api.getArtistAudios(
-            artistId,
-            page: currentPage,
-            pagesize: batchSize,
-            sort: currentSort,
-            noCache: true,
-          );
-          if (pageResult == null || pageResult.songs.isEmpty) break;
-          allSongs.addAll(pageResult.songs);
-          if (pageResult.songs.length < batchSize) break;
-          currentPage++;
-        }
-      }
-
-      // API 返回不足时，用搜索补充
-      final expectedTotal = firstPage?.total ?? 0;
-      if (allSongs.isEmpty || (expectedTotal > 0 && allSongs.length < expectedTotal && allSongs.length < 30)) {
-        final searchSongs = await _searchArtistSongs(api, artistId, artistName);
-        if (!mounted || token != _fetchToken) return;
-        if (searchSongs.isNotEmpty) {
-          final existingHashes = allSongs.map((s) => s.hash).toSet();
-          for (final song in searchSongs) {
-            if (!existingHashes.contains(song.hash)) {
-              allSongs.add(song);
-              existingHashes.add(song.hash);
-            }
-          }
-        }
-      }
-
-      if (!mounted || token != _fetchToken) return;
-
-      setState(() {
-        _songs = allSongs.map((s) {
-          final song = s.toSong();
-          return song.copyWith(artistId: song.artistId ?? artistId);
-        }).toList();
-        // 写真取图键：优先「本歌手独唱曲」。热门曲常是多歌手合作曲，上游
-        // `/images/audio` 按歌曲返回该曲**全部歌手**的写真，直接用第一首 hash
-        // 会让别人的照片混进本页轮播（缺陷修复）。
-        // 已有值时只做「非 solo → solo」的改善式替换：hot/new 切换会让本函数重跑，
-        // 无谓换键会让 banner 重新拉图、轮播跳回第 0 页。
-        final photoPick = pickArtistPhotoHash(
-          _songs,
-          artistId: artistId,
-          artistName: artistName,
-        );
-        if (_photoHash == null || (!_photoHashIsSolo && photoPick.isSolo)) {
-          _photoHash = photoPick.hash;
-          _photoHashIsSolo = photoPick.isSolo;
-        }
-        _isLoading = false;
-        _invalidateDisplaySongs();
       });
-    } catch (e) {
-      if (mounted && token == _fetchToken) {
-        setState(() {
-          _error = e.toString();
-          _isLoading = false;
-        });
+    });
+  }
+
+  /// 歌曲上屏（含写真取图键优选）。每批 / 首屏 / 搜索补充共用。
+  void _applySongs(List<KugouSongDetail> fetched) {
+    if (!mounted) return;
+    setState(() {
+      _songs = buildArtistPageSongs(fetched, widget.artistId);
+      // 写真取图键：优先「本歌手独唱曲」。热门曲常是多歌手合作曲，上游
+      // `/images/audio` 按歌曲返回该曲**全部歌手**的写真，直接用第一首 hash
+      // 会让别人的照片混进本页轮播（缺陷修复）。
+      // 已有值时只做「非 solo → solo」的改善式替换：hot/new 切换会让本函数重跑，
+      // 无谓换键会让 banner 重新拉图、轮播跳回第 0 页。
+      final photoPick = pickArtistPhotoHash(
+        _songs,
+        artistId: widget.artistId,
+        artistName: widget.artistName,
+      );
+      if (_photoHash == null || (!_photoHashIsSolo && photoPick.isSolo)) {
+        _photoHash = photoPick.hash;
+        _photoHashIsSolo = photoPick.isSolo;
       }
+      _invalidateDisplaySongs();
+    });
+  }
+
+  /// 搜索补充并合入已有歌曲（hash 去重）。[existing] 为当前已上屏的接口数据。
+  Future<void> _supplementBySearch(
+    KugouApiClient api,
+    String artistId,
+    String artistName,
+    List<KugouSongDetail> existing, {
+    bool Function()? isCurrent,
+  }) async {
+    final searchSongs = await _searchArtistSongs(api, artistId, artistName);
+    if (isCurrent != null && !isCurrent()) return;
+    if (!mounted) return;
+    if (searchSongs.isEmpty) {
+      // 无补充：仅把已有数据上屏（首屏为空时落「暂无歌曲」空态）
+      if (existing.isNotEmpty) _applySongs(existing);
+      return;
     }
+    final existingHashes = <String>{for (final s in existing) s.hash};
+    final merged = <KugouSongDetail>[...existing];
+    for (final song in searchSongs) {
+      if (existingHashes.contains(song.hash)) continue;
+      existingHashes.add(song.hash);
+      merged.add(song);
+    }
+    _applySongs(merged);
   }
 
   /// 通过搜索获取该歌手的歌曲，用 artistId 精确匹配
@@ -869,7 +933,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
     final description = _description;
     if (description == null || description.isEmpty) return;
     final colorScheme = Theme.of(context).colorScheme;
-    showModalBottomSheet<void>(
+    showGlassModalSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
@@ -916,13 +980,163 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
     context.read<PlayerProvider>().playOnlinePlaylist(_displaySongs, 0);
   }
 
+  /// 写真底缘的三按钮行：ⓘ 歌手详情 / ▶ 播放全部 / ☆ 关注。
+  ///
+  /// 外形取自 m3e 原生 shapes：左「歌手详情」= 4 瓣 cookie、右「关注」= 8 角 sunny、
+  /// 中间「播放全部」= 128×56 胶囊（`M3EButtonShape.round` 在非正方形下即
+  /// stadium）。玻璃关时用 [m3eShapeClip] 把原 M3EFilledButton 裁出轮廓；玻璃开时
+  /// 换成同尺寸同轮廓的 [GlassShapeButton]（clipper 走同一套 `M3EClipper`），
+  /// 切换开关整行不跳变。图标色仍按强调程度区分：主钮 primary、侧钮 onSurface、
+  /// 关注态 error。
+  Widget _buildPhotoActionRow(ColorScheme colorScheme) {
+    // 玻璃开关与档位即时生效：设置页拨开关/切档时本页可能仍在栈内（不会重建），
+    // 这里订阅而不是只读一次，切回来才是新的玻璃形态。
+    return ListenableBuilder(
+      listenable: Listenable.merge([kLiquidGlassEnabled, kGlassTier]),
+      builder: (context, _) => _buildPhotoActionRowBody(colorScheme),
+    );
+  }
+
+  Widget _buildPhotoActionRowBody(ColorScheme colorScheme) {
+    final bool glass = kLiquidGlassSupported && kLiquidGlassEnabled.value;
+    // tv: onSelect 与 onPressed 取同一个动作（null 时两边同时置灰），
+    // 避免焦点落在点不动的按钮上。
+    final VoidCallback? infoAction =
+        _description != null ? _showArtistInfoSheet : null;
+    final VoidCallback? playAction =
+        _displaySongs.isNotEmpty ? _playAll : null;
+    final VoidCallback? followAction = _isFollowLoading ? null : _toggleFollow;
+
+    // 左右两颗侧钮：参考图是 4 瓣 / 8 角的不规则形状，形状取自 m3e 的
+    // `Shapes` 目录（与 M3E 加载指示器同一套引擎），按钮本体不变、只裁外形。
+    final Widget infoButton = _tvFocusableButton(
+      infoAction,
+      debugLabel: _description != null ? 'artist_info' : 'artist_info_disabled',
+      glass
+          ? GlassShapeButton(
+              onPressed: infoAction,
+              size: const Size.square(56),
+              shape: Shapes.c4SidedCookie,
+              iconColor: colorScheme.onSurface,
+              tooltip: _description != null ? '歌手详情' : '暂无歌手介绍',
+              icon: const Icon(Icons.info_outline),
+            )
+          : m3eShapeClip(
+              Shapes.c4SidedCookie,
+              child: M3EFilledButton.tonal(
+                onPressed: infoAction,
+                tooltip: _description != null ? '歌手详情' : '暂无歌手介绍',
+                shape: M3EButtonShape.round,
+                decoration: M3EButtonDecoration(
+                  fixedSize: const Size(56, 56),
+                  padding: EdgeInsets.zero,
+                  backgroundColor: _photoButtonBackground(colorScheme),
+                  foregroundColor: _photoButtonForeground(colorScheme),
+                ),
+                child: const Icon(Icons.info_outline),
+              ),
+            ),
+    );
+
+    // 中间主钮：参考图是横向白色胶囊（127×56 dp），不是正圆。
+    // m3e 的 `M3EButtonShape.round` 圆角取高度一半，128×56 下天然是 stadium，
+    // 与参考图一致；不要换成 `Shapes.pill` —— 那个路径是斜的，拉伸后是蛋形。
+    final Widget playButton = _tvFocusableButton(
+      playAction,
+      debugLabel: _displaySongs.isNotEmpty
+          ? 'artist_play_all'
+          : 'artist_play_all_disabled',
+      glass
+          ? GlassShapeButton(
+              onPressed: playAction,
+              size: const Size(128, 56),
+              iconSize: 28,
+              iconColor: colorScheme.primary,
+              tooltip: '播放全部',
+              icon: const Icon(Icons.play_arrow),
+            )
+          : M3EFilledButton(
+              onPressed: playAction,
+              tooltip: '播放全部',
+              shape: M3EButtonShape.round,
+              decoration: M3EButtonDecoration(
+                fixedSize: const Size(128, 56),
+                padding: EdgeInsets.zero,
+                backgroundColor: WidgetStatePropertyAll(colorScheme.primary),
+                foregroundColor: WidgetStatePropertyAll(colorScheme.onPrimary),
+              ),
+              child: const Icon(Icons.play_arrow, size: 28),
+            ),
+    );
+
+    final Widget followButton = _tvFocusableButton(
+      followAction,
+      debugLabel: 'artist_follow',
+      glass
+          ? GlassShapeButton(
+              onPressed: followAction,
+              size: const Size.square(56),
+              shape: Shapes.sunny,
+              iconColor: _isFollowing ? colorScheme.error : colorScheme.onSurface,
+              tooltip: _isFollowing ? '取消关注' : '关注歌手',
+              icon: _isFollowLoading
+                  ? const M3ELoadingIndicator(
+                      constraints: BoxConstraints.tightFor(
+                          width: 24, height: 24),
+                    )
+                  : Icon(
+                      _isFollowing
+                          ? Icons.favorite
+                          : Icons.favorite_border,
+                    ),
+            )
+          : m3eShapeClip(
+              Shapes.sunny,
+              child: M3EFilledButton.tonal(
+                onPressed: followAction,
+                tooltip: _isFollowing ? '取消关注' : '关注歌手',
+                shape: M3EButtonShape.round,
+                decoration: M3EButtonDecoration(
+                  fixedSize: const Size(56, 56),
+                  padding: EdgeInsets.zero,
+                  backgroundColor: _photoButtonBackground(colorScheme),
+                  foregroundColor: _photoButtonForeground(colorScheme),
+                ),
+                child: _isFollowLoading
+                    ? const M3ELoadingIndicator(
+                        constraints:
+                            BoxConstraints.tightFor(width: 24, height: 24),
+                      )
+                    : Icon(
+                        _isFollowing
+                            ? Icons.favorite
+                            : Icons.favorite_border,
+                        color: _isFollowing ? colorScheme.error : null,
+                      ),
+              ),
+            ),
+    );
+
+    // 间距按参考图的 10~12 dp（原 24 dp 在加了胶囊主钮后会显得太散）。
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        infoButton,
+        const Gap(AppSpacing.md),
+        playButton,
+        const Gap(AppSpacing.md),
+        followButton,
+      ],
+    );
+  }
+
   /// tv: M3E 按钮本身不带焦点节点（m3e_core 的按钮只接管按压手势），TV 下必须
   /// 包成 [DpadFocusable] 才能被遥控选中——写真底缘的「详情/播放全部/关注」
   /// 三键此前完全无法聚焦（2026-10-04）。
   ///
   /// [action] 为 null（按钮置灰）时一并退出遍历，与触屏的禁用语义一致。
   ///
-  /// tv: 焦点落在三按钮上时，左右键用来翻写真页（banner 自己的焦点节点已被
+  /// 焦点落在三按钮上时，左右键用来翻写真页（banner 自己的焦点节点已被
   /// 排除出遍历，收不到按键），避免 TV 上写真只能等自动轮播。
   Widget _tvFocusableButton(
     VoidCallback? action,
@@ -1017,7 +1231,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
               ),
               decoration: BoxDecoration(
                 color: colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: AppRadius.smAll,
               ),
               child: Text(
                 '$count',
@@ -1067,30 +1281,13 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
   /// 专辑 / MV 空态：同 [_buildLoadingSliver] 撑一屏，理由一致
   /// （确实没内容的 Tab 也不该把页面高度压塌）。样式沿用歌曲空态：图标 + 一行文案。
   Widget _buildMediaEmptyState(String text, IconData icon) {
-    final colorScheme = Theme.of(context).colorScheme;
     return SliverToBoxAdapter(
       child: SizedBox(
         height: _mediaPlaceholderHeight,
         child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(AppSpacing.xxl),
-            child: Column(
-              children: [
-                Icon(
-                  icon,
-                  size: 48,
-                  color: colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
-                ),
-                const Gap(AppSpacing.md),
-                Text(
-                  text,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                ),
-              ],
-            ),
-          ),
+          // 统一用 AppEmptyState（图标 48 + titleMedium + 单层 onSurfaceVariant）；
+          // 原来是 bodyMedium 且图标叠 alpha 0.5，与其它页的空态不同档。
+          child: AppEmptyState(icon: icon, title: text),
         ),
       ),
     );
@@ -1152,6 +1349,10 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
     final themeProvider = context.watch<ThemeProvider>();
     final bannerH = _bannerH =
         artistBannerHeightFor(MediaQuery.sizeOf(context).height);
+    // 标题与顶栏遮罩共用同一淡入进度：banner 底缘进入顶栏前 60px 起，
+    // 到 banner 完全滚入后渐显到 1。遮罩跟随标题一起淡入/淡出，不再常驻。
+    final titleFade = ((_scrollOffset - (bannerH - kToolbarHeight)) / 60.0)
+        .clamp(0.0, 1.0);
 
     return Scaffold(
       // 写真铺到屏幕顶（y=0）。上轮教训：extendBodyBehindAppBar 只对
@@ -1160,6 +1361,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
       // 顶部压暗层在 header 内保证图标对比度。
       extendBodyBehindAppBar: true,
       appBar: AppBar(
+        leading: glassBackLeading(context),
         centerTitle: false,
         elevation: 0,
         actions: [
@@ -1171,7 +1373,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
               final present =
                   blacklist.statusFor('singer', widget.artistId) ==
                       BlacklistStatus.present;
-              return IconButton(
+              return AppIconButton(
                 icon: _isBlacklistToggling
                     ? const SizedBox(
                         width: 18,
@@ -1191,20 +1393,21 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
           // 搜索：歌曲 / 专辑两个 Tab 都能开（专辑按名客户端过滤），MV 不显示
           if (_tab != _ArtistTab.mv &&
               (_songs.isNotEmpty || _albums.isNotEmpty))
-            IconButton(
+            AppIconButton(
               icon: Icon(_isSearching ? Icons.close : Icons.search),
               onPressed: _toggleSearch,
               tooltip: '搜索',
             ),
           // 定位正在播放只对歌曲有意义；排序两个列表各自一套选项
           if (_tab == _ArtistTab.songs && _songs.isNotEmpty)
-            IconButton(
+            AppIconButton(
               icon: const Icon(Icons.my_location),
               onPressed: _scrollToPlayingSong,
               tooltip: '定位正在播放',
             ),
           if (_tab == _ArtistTab.songs && _songs.isNotEmpty)
             M3ESortButton<String>(
+              glass: kLiquidGlassSupported && kLiquidGlassEnabled.value,
               tooltip: '排序',
               // 图标随升/降序切换（与歌单页一致）
               icon: _sortAscending
@@ -1247,6 +1450,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
           if (_tab == _ArtistTab.albums &&
               (_albums.isNotEmpty || _albumsLoading))
             M3ESortButton<String>(
+              glass: kLiquidGlassSupported && kLiquidGlassEnabled.value,
               tooltip: '专辑排序',
               // 图标随升/降序切换（与歌单页一致）
               icon: _albumSortAscending
@@ -1273,6 +1477,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
           // 一旦按结果条数隐藏，用户就再也切不回其它分类。
           if (_tab == _ArtistTab.mv)
             M3ESortButton<String>(
+              glass: kLiquidGlassSupported && kLiquidGlassEnabled.value,
               tooltip: 'MV 分类',
               icon: Icons.filter_alt_outlined,
               current: _mvTag,
@@ -1288,24 +1493,36 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
         // 顶栏在「banner 底缘即将进入顶栏」前 60px 起从透明渐变到
         // surface，banner 完全滑入顶栏下时已是不透穿底——渐变窗口若
         // 压在 banner 出屏之后，会让列表短暂透在顶栏下显杂乱（真机反馈）。
-        backgroundColor: Color.lerp(
-          Colors.transparent,
-          colorScheme.surface,
-          (_scrollOffset - (bannerH - kToolbarHeight - 60))
-              .clamp(0.0, 60.0) /
-              60,
-        )!,
+        // 玻璃：顶栏透明让写真/列表从栏下透出（玻璃按钮捕获身后内容）；
+        // 其余走主页同款 surface alpha 渐变（不再 lerp 中点发灰）。
+        backgroundColor: kLiquidGlassSupported && kLiquidGlassEnabled.value
+            ? Colors.transparent
+            : colorScheme.surface.withValues(
+                alpha: ((_scrollOffset - (bannerH - kToolbarHeight - 60)) / 60.0)
+                    .clamp(0.0, 1.0),
+              ),
         surfaceTintColor: Colors.transparent,
         scrolledUnderElevation: 0,
+        // 玻璃模式补主页同款 alpha 渐变遮罩：状态栏区保持不透明、
+        // 标题行向下渐隐。跟随标题进度 [titleFade] 一起淡入/淡出——
+        // 顶部写真完整可见时遮罩为 0（不挡写真），滚入顶栏后随标题渐显。
+        flexibleSpace: kLiquidGlassSupported && kLiquidGlassEnabled.value
+            ? Opacity(
+                opacity: titleFade,
+                child: const GlassTopMask(),
+              )
+            : null,
         // 顶栏标题：顶栏变实底后再 fade-in 显示歌手名
         title: Opacity(
-          opacity: ((_scrollOffset - (bannerH - kToolbarHeight)) / 60.0)
-              .clamp(0.0, 1.0),
+          opacity: titleFade,
           child: Text(
             widget.artistName,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontWeight: FontWeight.bold),
+            // 裸 TextStyle(bold) 会吃 appBarTheme.titleTextStyle(22/w400) 再 bold，
+            // 渲染成 22/w700；其它页标题统一是 titleLarge 的 22/w600，
+            // 翻页时会突然变粗。这里显式取 titleLarge 保持全站一致。
+            style: Theme.of(context).textTheme.titleLarge,
           ),
         ),
       ),
@@ -1331,111 +1548,15 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
                         flipKey: _photoFlipKey,
                         active: _scrollOffset < bannerH,
                         // A 方案三按钮行：ⓘ 详情 / ▶ 播放全部 / ☆ 关注。
-                        // M3EFilledButton（m3e_core）：默认 elevation 0 无阴影，
-                        // 按下圆→方形变（pressedRadius token），取色走主题 token
-                        // （tonal=secondaryContainer，主钮=primary）。
                         // 叠加在写真底缘淡出区内（header.actions 槽）。
-                        actions: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            // tv: onSelect 与 onPressed 取同一个动作（null 时
-                            // 两边同时置灰），避免焦点落在点不动的按钮上。
-                            _tvFocusableButton(
-                              _description != null
-                                  ? _showArtistInfoSheet
-                                  : null,
-                              debugLabel: _description != null
-                                  ? 'artist_info'
-                                  : 'artist_info_disabled',
-                              M3EFilledButton.tonal(
-                                onPressed: _description != null
-                                    ? _showArtistInfoSheet
-                                    : null,
-                                tooltip: _description != null
-                                    ? '歌手详情'
-                                    : '暂无歌手介绍',
-                                shape: M3EButtonShape.round,
-                                decoration: M3EButtonDecoration(
-                                  fixedSize: const Size(56, 56),
-                                  padding: EdgeInsets.zero,
-                                  backgroundColor: _photoButtonBackground(
-                                    colorScheme),
-                                  foregroundColor: _photoButtonForeground(
-                                    colorScheme),
-                                ),
-                                child: const Icon(Icons.info_outline),
-                              ),
-                            ),
-                            const Gap(AppSpacing.xl),
-                            _tvFocusableButton(
-                              _displaySongs.isNotEmpty ? _playAll : null,
-                              debugLabel: _displaySongs.isNotEmpty
-                                  ? 'artist_play_all'
-                                  : 'artist_play_all_disabled',
-                              M3EFilledButton(
-                                onPressed: _displaySongs.isNotEmpty
-                                    ? _playAll
-                                    : null,
-                              tooltip: '播放全部',
-                              shape: M3EButtonShape.round,
-                              decoration: M3EButtonDecoration(
-                                fixedSize: const Size(80, 80),
-                                padding: EdgeInsets.zero,
-                                backgroundColor: WidgetStatePropertyAll(
-                                  colorScheme.primary,
-                                ),
-                                foregroundColor: WidgetStatePropertyAll(
-                                  colorScheme.onPrimary,
-                                ),
-                              ),
-                                child: const Icon(
-                                  Icons.play_arrow,
-                                  size: 36,
-                                ),
-                              ),
-                            ),
-                            const Gap(AppSpacing.xl),
-                            _tvFocusableButton(
-                              _isFollowLoading ? null : _toggleFollow,
-                              debugLabel: 'artist_follow',
-                              M3EFilledButton.tonal(
-                                onPressed:
-                                    _isFollowLoading ? null : _toggleFollow,
-                                tooltip:
-                                    _isFollowing ? '取消关注' : '关注歌手',
-                                shape: M3EButtonShape.round,
-                                decoration: M3EButtonDecoration(
-                                  fixedSize: const Size(56, 56),
-                                  padding: EdgeInsets.zero,
-                                  backgroundColor: _photoButtonBackground(
-                                    colorScheme),
-                                  foregroundColor: _photoButtonForeground(
-                                    colorScheme),
-                                ),
-                                child: _isFollowLoading
-                                    ? const M3ELoadingIndicator(
-                                        constraints: BoxConstraints.tightFor(
-                                            width: 24, height: 24),
-                                      )
-                                    : Icon(
-                                        _isFollowing
-                                            ? Icons.favorite
-                                            : Icons.favorite_border,
-                                        color: _isFollowing
-                                            ? colorScheme.error
-                                            : null,
-                                      ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        actions: _buildPhotoActionRow(colorScheme),
                       ),
                     ),
                     // Tab 行：歌曲 / 专辑 / MV（专辑与 MV 首次切入才拉第一页）
                     _buildTabBarSliver(),
                     // 歌曲列表控制栏
                     if (_tab == _ArtistTab.songs &&
-                        (_songs.isNotEmpty || _isLoading))
+                        (_songs.isNotEmpty || _songsLoading))
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
@@ -1460,7 +1581,7 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
                                   ),
                                   decoration: BoxDecoration(
                                     color: colorScheme.surfaceContainerHighest,
-                                    borderRadius: BorderRadius.circular(10),
+                                    borderRadius: AppRadius.smAll,
                                   ),
                                   child: Text(
                                     '${_displaySongs.length}',
@@ -1544,46 +1665,22 @@ class _ArtistDetailPageState extends State<ArtistDetailPage> {
                         _displaySongs.isEmpty &&
                         _songs.isNotEmpty)
                       SliverToBoxAdapter(
-                        child: Padding(
-                          padding: const EdgeInsets.all(AppSpacing.xxl),
-                          child: Column(
-                            children: [
-                              Icon(Icons.search_off, size: 48, color: colorScheme.onSurfaceVariant.withValues(alpha: 0.5,
-                              ),
-                            ),
-                              const Gap(AppSpacing.sm),
-                              Text(
-                                '没有找到「$_searchQuery」相关的歌曲',
-                                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: colorScheme.onSurfaceVariant,
-                                  ),
-                              ),
-                            ],
-                          ),
+                        child: AppEmptyState(
+                          icon: Icons.search_off,
+                          title: '没有找到「$_searchQuery」相关的歌曲',
                         ),
                       )
+                    else if (_tab == _ArtistTab.songs &&
+                            _songsLoading &&
+                            _songs.isEmpty)
+                      // 首屏歌曲加载中：整页闸门已开（header/页签可见），
+                      // 歌曲区只占小指示，不再整页转圈
+                      _buildLoadingSliver(small: true)
                     else if (_tab == _ArtistTab.songs && _songs.isEmpty)
-                      SliverToBoxAdapter(
-                        child: Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(AppSpacing.xxl),
-                            child: Column(
-                              children: [
-                                Icon(
-                                  Icons.music_off,
-                                  size: 48,
-                                  color: colorScheme.onSurfaceVariant.withValues(alpha: 0.5,
-                                ),
-                                ),
-                                const Gap(AppSpacing.md),
-                                Text(
-                                  '暂无歌曲',
-                                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                      const SliverToBoxAdapter(
+                        child: AppEmptyState(
+                          icon: Icons.music_off,
+                          title: '暂无歌曲',
                         ),
                       )
                     else if (_tab == _ArtistTab.songs)

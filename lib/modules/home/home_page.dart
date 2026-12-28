@@ -1,5 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
@@ -15,7 +15,9 @@ import '../../providers/kugou_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
 import '../../widgets/album_card.dart';
+import '../../widgets/glass/glass_controls.dart';
 import '../../widgets/song_list_item.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 import '../login/login_page.dart';
 import '../player/secondary_mini_player.dart';
 
@@ -85,42 +87,48 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层；首页内容顶部让出顶栏高度，滚动内容从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost ? glassTopContentInset(context) : 0;
+    final Widget title = Text(
+      'MD3Music',
+      style: textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
+    );
+    final List<Widget> actions = [
+      Consumer<KugouProvider>(
+        builder: (context, kugouProvider, child) {
+          final userInfo = kugouProvider.userInfo;
+          final isLoggedIn = kugouProvider.isLoggedIn;
+
+          return Padding(
+            padding: const EdgeInsets.only(right: AppSpacing.sm),
+            child: Tooltip(
+              message: isLoggedIn ? (userInfo?.nickname ?? '用户') : '登录',
+              child: AppIconButton(
+                icon: _buildUserAvatar(userInfo, isLoggedIn, colorScheme),
+                onPressed: _navigateToLogin,
+              ),
+            ),
+          );
+        },
+      ),
+    ];
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          'MD3Music',
-          style: textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
-        ),
-        actions: [
-          Consumer<KugouProvider>(
-            builder: (context, kugouProvider, child) {
-              final userInfo = kugouProvider.userInfo;
-              final isLoggedIn = kugouProvider.isLoggedIn;
-
-              return Padding(
-                padding: const EdgeInsets.only(right: AppSpacing.sm),
-                child: Tooltip(
-                  message: isLoggedIn ? (userInfo?.nickname ?? '用户') : '登录',
-                  child: IconButton(
-                    icon: _buildUserAvatar(userInfo, isLoggedIn, colorScheme),
-                    onPressed: _navigateToLogin,
-                  ),
-                ),
-              );
-            },
-          ),
-        ],
-      ),
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(context, title: title, actions: actions)
+          : AppBar(title: title, actions: actions),
       body: Md3PullToRefresh(
         onRefresh: _loadData,
         child: CustomScrollView(
           slivers: [
             SliverToBoxAdapter(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(
+                padding: EdgeInsets.fromLTRB(
                   AppSpacing.lg,
-                  AppSpacing.xl,
+                  AppSpacing.xl + topInset,
                   AppSpacing.lg,
                   AppSpacing.sm,
                 ),
@@ -578,8 +586,15 @@ class _PlaylistDetailPageState extends State<_PlaylistDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层；歌单歌曲列表顶部让出顶栏高度，滚动内容从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost ? glassTopContentInset(context) : 0;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.playlist.name)),
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(context, title: Text(widget.playlist.name))
+          : AppBar(title: Text(widget.playlist.name)),
       body: SecondaryMiniPlayerHost(
         child: Consumer<KugouProvider>(
         builder: (context, kugouProvider, child) {
@@ -603,7 +618,12 @@ class _PlaylistDetailPageState extends State<_PlaylistDetailPage> {
             );
           }
           return ListView.builder(
-            padding: const EdgeInsets.all(AppSpacing.lg),
+            padding: EdgeInsets.only(
+              left: AppSpacing.lg,
+              top: AppSpacing.lg + topInset,
+              right: AppSpacing.lg,
+              bottom: glassBottomContentInset(context, min: AppSpacing.lg),
+            ),
             itemCount: songs.length,
             itemBuilder: (context, index) {
               final song = songs[index].toSong();
@@ -647,8 +667,15 @@ class _RankDetailPageState extends State<_RankDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层；榜单歌曲列表顶部让出顶栏高度，滚动内容从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost ? glassTopContentInset(context) : 0;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.rankName)),
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(context, title: Text(widget.rankName))
+          : AppBar(title: Text(widget.rankName)),
       body: SecondaryMiniPlayerHost(
         child: Consumer<KugouProvider>(
         builder: (context, kugouProvider, child) {
@@ -672,7 +699,12 @@ class _RankDetailPageState extends State<_RankDetailPage> {
             );
           }
           return ListView.builder(
-            padding: const EdgeInsets.all(AppSpacing.lg),
+            padding: EdgeInsets.only(
+              left: AppSpacing.lg,
+              top: AppSpacing.lg + topInset,
+              right: AppSpacing.lg,
+              bottom: glassBottomContentInset(context, min: AppSpacing.lg),
+            ),
             itemCount: songs.length,
             itemBuilder: (context, index) {
               final song = songs[index].toSong();

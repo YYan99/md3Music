@@ -1,11 +1,18 @@
 import 'dart:async';
 
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../core/build_flags.dart';
+import '../../core/glass/glass_mode.dart';
+import '../../core/glass/glass_style.dart';
+import '../../core/layout/bottom_chrome_frost.dart';
+import '../../core/layout/bottom_chrome_scope.dart';
+import '../../core/layout/glass_dock_raise.dart';
+import '../../core/layout/page_title_alignment.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_text_context_menu.dart';
 import '../../core/utils/app_toast.dart';
@@ -14,6 +21,11 @@ import '../../providers/listen_together_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/listen_together_api.dart';
 import '../../services/kugou_api/listen_together_models.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_sheet.dart';
+import '../../widgets/glass/glass_tab_bar.dart';
+import '../../widgets/glass/glass_top_mask.dart';
+import '../../widgets/glass/top_bar_frost.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
 import 'create_room_sheet.dart';
@@ -55,6 +67,38 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
       lt.loadSquare();
     });
   }
+
+  /// 液态玻璃判定：每次构建重算；[build] 顶层订阅总开关与自定义参数，
+  /// 运行时翻转 / 拖动参数都能即时换型。
+  bool get _glassOn => kLiquidGlassSupported && kLiquidGlassEnabled.value;
+
+  /// 搜索行的几何拆分（三处都从这里取，改任一处让位自动跟上）。
+  ///
+  /// 原先写死 `_kGlassSearchRowHeight = 60`，但真实构成是
+  /// 「浮层上下留白 6+6 + 胶囊内 4+4 + 字段 48」= **68**：让位少算 8dp，
+  /// 静止时首张房间卡上沿会钻到搜索胶囊底下（2026-12-01 收敛时改掉）。
+  static const double _kSearchFieldHeight = 48;
+  static const double _kSearchCapsulePaddingY = 4;
+  static const double _kSearchRowPaddingY = 6;
+
+  /// 玻璃搜索行完整高度 = 浮层上下留白 + 胶囊 + 字段。
+  static const double _kGlassSearchRowHeight = _kSearchFieldHeight +
+      _kSearchCapsulePaddingY * 2 +
+      _kSearchRowPaddingY * 2;
+
+  /// 玻璃浮顶栏 + 页签 + 搜索行之下，滚动内容顶部应让出的高度。非浮层形态为 0。
+  ///
+  /// 内衬放在**滚动视图内部**（列表 listPadding）：静止时首项落在搜索框
+  /// 下方不被遮住；滚动时首项上移、从浮层玻璃件**背后**经过 ——
+  /// prism 才能折射到真实卡片（其他页面同款做法）。
+  ///
+  /// 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）沿用同一套浮层几何：
+  /// 栏体变模糊，页签条回落普通 Material 页签（48）而非加高的玻璃页签（70）。
+  double _glassTopInset(BuildContext context) => appBarFloats(context)
+      ? glassTopContentInset(context) +
+          (_glassOn ? GlassTabBar.glassHeight : kTextTabBarHeight) +
+          (_scopeIndex == 0 ? _kGlassSearchRowHeight : 0)
+      : 0;
 
   String? _selfUserId() => context.read<KugouProvider>().userid;
 
@@ -120,7 +164,7 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
         break;
       }
     }
-    final joined = await showM3EModalBottomSheet<bool>(
+    final joined = await showGlassM3EModalSheet<bool>(
       context: context,
       isScrollControlled: true,
       builder: (_) => RoomPreviewSheet(brief: brief ?? MusicRoomBrief.byRoomId(roomId)),
@@ -130,7 +174,7 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
   }
 
   Future<void> _createRoom() async {
-    final created = await showM3EModalBottomSheet<bool>(
+    final created = await showGlassM3EModalSheet<bool>(
       context: context,
       isScrollControlled: true,
       builder: (_) => const CreateRoomSheet(),
@@ -144,7 +188,7 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
   }
 
   Future<void> _joinById() async {
-    final id = await showM3EModalBottomSheet<String>(
+    final id = await showGlassM3EModalSheet<String>(
       context: context,
       isScrollControlled: true,
       builder: (_) => const JoinRoomSheet(),
@@ -178,54 +222,275 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
     );
   }
 
+  /// 广场 / 我的房间切换控件（玻璃关：body 内的 M3E 二选一；玻璃开：
+  /// AppBar.bottom 的玻璃 Dock）。文案与图标只在此处声明一次。
+  Widget _scopeToggle() => M3EToggleButtonGroup(
+        actions: const [
+          M3EToggleButtonGroupAction(
+            label: Text('广场'),
+            icon: Icon(Icons.explore_outlined),
+          ),
+          M3EToggleButtonGroupAction(
+            label: Text('我的房间'),
+            icon: Icon(Icons.meeting_room_outlined),
+          ),
+        ],
+        selectedIndex: _scopeIndex,
+        onSelectedIndexChanged: _switchScope,
+      );
+
   @override
   Widget build(BuildContext context) {
+    // MaterialApp.builder 的 GlassLayer 只换宿主 Scope，缓存的 child 子树
+    // 不会重建；不订阅时开关翻转后 extendBodyBehindAppBar / 顶部内衬会停在
+    // 旧值（charts_page.dart 的既有教训）。自定义参数档也要即时生效。
+    return ListenableBuilder(
+      listenable: Listenable.merge([kLiquidGlassEnabled, kGlassStyleOverrides]),
+      builder: (context, _) => _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     final provider = context.watch<ListenTogetherProvider>();
+    // 顶栏浮层形态：液态玻璃或毛玻璃（与底栏共用毛玻璃开关）二者其一。
+    // 毛玻璃只换栏体背景层（模糊），页签条 / 搜索框 / 按钮栏沿用浮层几何。
+    final bool glassLike = appBarFloats(context);
     return Scaffold(
-      appBar: ScrollAwareAppBar(title: '一起听'),
-      body: Column(
-        children: [
-          // 广场 / 我的房间切换（与创建托盘房型同款二选一控件）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
-            child: Center(
-              child: M3EToggleButtonGroup(
-                actions: const [
-                  M3EToggleButtonGroupAction(
-                    label: Text('广场'),
-                    icon: Icon(Icons.explore_outlined),
+      // 玻璃 / 毛玻璃态：内容滚到浮顶栏之下，背景层才有内容可透出。
+      extendBodyBehindAppBar: glassLike,
+      appBar: glassLike
+          // 手写五件套外套一层 [GlassChromeAppBar]：停在列表顶部时隐去遮罩与
+          // 顶栏按钮的玻璃底，开始滚动后淡入（见 glass_chrome.dart）。
+          // 非玻璃 / 非毛玻璃态走下面的 ScrollAwareAppBar 分支，不经过本外壳。
+          ? GlassChromeAppBar(
+              // 显隐驱动器只服务液态玻璃；毛玻璃顶栏是常驻衬底，不经 Host。
+              enabled: _glassOn,
+              appBar: AppBar(
+                backgroundColor: Colors.transparent,
+                elevation: 0,
+                scrolledUnderElevation: 0,
+                surfaceTintColor: Colors.transparent,
+                foregroundColor: Theme.of(context).colorScheme.onSurface,
+                leading: glassBackLeading(context),
+                centerTitle: centerPageTitle(
+                  context,
+                  tabId: 'listen_together',
+                ),
+                title: Text(
+                  '一起听',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleLarge
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                // 玻璃态遮罩只覆盖「状态栏 + 工具栏」，否则下面的页签 Dock 会被
+                // 糊住（同 favorites_page.dart 的做法）；毛玻璃态整条顶栏（含
+                // 页签条）共用一块模糊背景层。
+                flexibleSpace: _glassOn
+                    ? GlassChromeFade(
+                        child: GlassTopMask(
+                          height: MediaQuery.viewPaddingOf(context).top +
+                              kToolbarHeight,
+                        ),
+                      )
+                    : const TopBarFrostLayer(),
+                // 玻璃态切换行换成与底部 Dock 同款的玻璃页签；毛玻璃 / 普通态
+                // 由 materialBuilder 逐像素回落原 M3E 二选一（非玻璃页签高 48）。
+                bottom: GlassTabBar(
+                  labels: const ['广场', '我的房间'],
+                  selectedIndex: _scopeIndex,
+                  onSelect: (index) => unawaited(_switchScope(index)),
+                  materialBuilder: () => SizedBox(
+                    height: kTextTabBarHeight,
+                    child: Center(child: _scopeToggle()),
                   ),
-                  M3EToggleButtonGroupAction(
-                    label: Text('我的房间'),
-                    icon: Icon(Icons.meeting_room_outlined),
-                  ),
-                ],
-                selectedIndex: _scopeIndex,
-                onSelectedIndexChanged: _switchScope,
-              ),
-            ),
-          ),
-          Expanded(
-            child: Md3PullToRefresh(
-              onRefresh: _scopeIndex == 0
-                  ? () => provider.loadSquare(refresh: true)
-                  : () async {
-                      final userId = _selfUserId();
-                      if (userId == null) return;
-                      await provider.loadMyRooms(selfUserId: userId);
-                    },
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: _kSquareMaxWidth),
-                  child: _buildBody(provider),
                 ),
               ),
+            )
+          : ScrollAwareAppBar(title: '一起听'),
+      // 玻璃 / 毛玻璃态用 Stack：列表铺满、搜索框与底栏作为浮层盖在列表之上，
+      // 房间卡片从它们**底下滚过**，背景层才有内容可采样（否则玻璃后面只有
+      // 一片纯色背景，看着「没优化」）。其余态保持原 Column 逐像素不变。
+      body: glassLike
+          ? _buildGlassBody(provider)
+          : Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
+                  child: Center(child: _scopeToggle()),
+                ),
+                Expanded(
+                  child: Md3PullToRefresh(
+                    onRefresh: _scopeIndex == 0
+                        ? () => provider.loadSquare(refresh: true)
+                        : () async {
+                            final userId = _selfUserId();
+                            if (userId == null) return;
+                            await provider.loadMyRooms(selfUserId: userId);
+                          },
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints:
+                            const BoxConstraints(maxWidth: _kSquareMaxWidth),
+                        child: _buildBody(provider),
+                      ),
+                    ),
+                  ),
+                ),
+                // 底部固定按钮栏：按钮占独立空间而非悬浮在卡片上，
+                // 列表滚动时不会被按钮盖住（此前 FAB 会截断卡片）
+                _CreateRoomBar(onCreate: _createRoom, onJoin: _joinById),
+              ],
+            ),
+    );
+  }
+
+  /// 玻璃态页面主体：列表铺满整屏，顶部留出自状态栏 + 工具栏 + 页签的高度，
+  /// 底部留出浮层按钮栏高度；玻璃搜索框与按钮栏浮在列表之上，卡片从其后滚过。
+  Widget _buildGlassBody(ListenTogetherProvider provider) {
+    final bool frost = !_glassOn && appBarFloats(context);
+    final double tabBarHeight =
+        _glassOn ? GlassTabBar.glassHeight : kTextTabBarHeight;
+    final double searchTop = MediaQuery.viewPaddingOf(context).top +
+        kToolbarHeight +
+        tabBarHeight;
+    return Stack(
+      children: [
+        // 列表本体：顶/底内衬都放进滚动视图内部（见 _buildBody 的 listPadding），
+        // 这样卡片会滚到玻璃搜索框和按钮栏**背后**，玻璃才有真实内容可折射。
+        // 这里绝不能再套一层固定 Padding —— 那会让玻璃后面只剩一片空白。
+        Positioned.fill(
+          child: Md3PullToRefresh(
+            onRefresh: _scopeIndex == 0
+                ? () => provider.loadSquare(refresh: true)
+                : () async {
+                    final userId = _selfUserId();
+                    if (userId == null) return;
+                    await provider.loadMyRooms(selfUserId: userId);
+                  },
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: _kSquareMaxWidth),
+                child: _buildBody(provider),
+              ),
             ),
           ),
-          // 底部固定按钮栏：按钮占独立空间而非悬浮在卡片上，
-          // 列表滚动时不会被按钮盖住（此前 FAB 会截断卡片）
-          _CreateRoomBar(onCreate: _createRoom, onJoin: _joinById),
-        ],
+        ),
+        // 搜索框浮层（仅广场 Tab）：钉在页签下方，卡片从它背后滚过。
+        // 毛玻璃态整行由 BottomChromeFrostBar 托底（模糊 + 着色），搜索框回落
+        // 普通 M3 输入框，不再照搬液态玻璃的透明胶囊。
+        if (_scopeIndex == 0)
+          Positioned(
+            top: searchTop,
+            left: 0,
+            right: 0,
+            child: frost
+                ? BottomChromeFrostBar(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints:
+                            const BoxConstraints(maxWidth: _kSquareMaxWidth),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            16,
+                            _kSearchRowPaddingY,
+                            16,
+                            _kSearchRowPaddingY,
+                          ),
+                          child: SizedBox(
+                            height: _kSearchFieldHeight +
+                                _kSearchCapsulePaddingY * 2,
+                            child: Center(child: _buildSearchField()),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : Center(
+                    child: ConstrainedBox(
+                      constraints:
+                          const BoxConstraints(maxWidth: _kSquareMaxWidth),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          16,
+                          _kSearchRowPaddingY,
+                          16,
+                          _kSearchRowPaddingY,
+                        ),
+                        child: _buildSearchField(),
+                      ),
+                    ),
+                  ),
+          ),
+        // 按钮栏浮层（钉底），卡片从它背后滚过，玻璃采样到真实内容。
+        // 毛玻璃态整条按钮栏由 BottomChromeFrostBar 托底（模糊 + 着色），
+        // 不再用实色 ColoredBox 遮死列表，也不是液态玻璃的透明按钮样式。
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: _glassOn
+              ? _CreateRoomBar(onCreate: _createRoom, onJoin: _joinById)
+              : frost
+              ? BottomChromeFrostBar(
+                  child: _CreateRoomBar(
+                    onCreate: _createRoom,
+                    onJoin: _joinById,
+                  ),
+                )
+              : _CreateRoomBar(onCreate: _createRoom, onJoin: _joinById),
+        ),
+      ],
+    );
+  }
+
+  /// 广场搜索框：玻璃态外套液态玻璃胶囊（输入、中文菜单、本地过滤全部沿用
+  /// 原 TextField），关闭时逐像素沿用现状。与 search_page.dart 同款做法。
+  Widget _buildSearchField() {
+    void onChanged(String v) => setState(() => _searchQuery = v.trim());
+    // 非液态玻璃（含毛玻璃）：普通 M3 输入框。毛玻璃态由顶部模糊栏托底，
+    // 不再照搬液态玻璃那套「透明无损描边胶囊」的适配。
+    if (!_glassOn) {
+      return TextField(
+        contextMenuBuilder: buildAppTextContextMenu,
+        decoration: const InputDecoration(
+          hintText: '搜索房间名 / 房主 / 正在播放',
+          isDense: true,
+          prefixIcon: Icon(Icons.search),
+          border: OutlineInputBorder(),
+        ),
+        onChanged: onChanged,
+      );
+    }
+    // 玻璃态：文字竖向居中（textAlignVertical + 对称 contentPadding），
+    // 去掉描边框让外层 LiquidGlass 成为唯一可见面。
+    final field = TextField(
+      contextMenuBuilder: buildAppTextContextMenu,
+      textAlignVertical: TextAlignVertical.center,
+      decoration: InputDecoration(
+        hintText: '搜索房间名 / 房主 / 正在播放',
+        isDense: false,
+        contentPadding: const EdgeInsets.symmetric(vertical: 12),
+        prefixIcon: const Icon(Icons.search, size: 20),
+        filled: true,
+        fillColor: Colors.transparent,
+        border: InputBorder.none,
+        enabledBorder: InputBorder.none,
+        focusedBorder: InputBorder.none,
+      ),
+      onChanged: onChanged,
+    );
+    return prismThemed(
+      context,
+      prism.LiquidGlass(
+        style: glassPillStyleOf(context),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: _kSearchCapsulePaddingY,
+          ),
+          child: SizedBox(height: _kSearchFieldHeight, child: field),
+        ),
       ),
     );
   }
@@ -235,25 +500,31 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
     final rooms = provider.rooms;
     // 首屏加载态
     if (provider.loadingSquare && rooms.isEmpty) {
-      return const Center(child: M3ELoadingIndicator());
+      return Padding(
+        padding: EdgeInsets.only(top: _glassTopInset(context)),
+        child: const Center(child: M3ELoadingIndicator()),
+      );
     }
     // 加载失败态（可重试）
     final error = provider.squareError;
     if (rooms.isEmpty && error != null && error.contains('失败')) {
       final cs = Theme.of(context).colorScheme;
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_off, size: 56, color: cs.outline),
-            const SizedBox(height: 12),
-            Text(error, style: Theme.of(context).textTheme.bodyLarge),
-            const SizedBox(height: 16),
-            M3EFilledButton(
-              onPressed: () => provider.loadSquare(refresh: true),
-              child: const Text('重新加载'),
-            ),
-          ],
+      return Padding(
+        padding: EdgeInsets.only(top: _glassTopInset(context)),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.cloud_off, size: 56, color: cs.outline),
+              const SizedBox(height: 12),
+              Text(error, style: Theme.of(context).textTheme.bodyLarge),
+              const SizedBox(height: 16),
+              M3EFilledButton(
+                onPressed: () => provider.loadSquare(refresh: true),
+                child: const Text('重新加载'),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -264,6 +535,7 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
       final cs = Theme.of(context).colorScheme;
       return ListView(
         children: [
+          SizedBox(height: _glassTopInset(context)),
           ?detachBanner,
           const SizedBox(height: 120),
           Icon(Icons.groups_outlined, size: 64, color: cs.outline),
@@ -307,24 +579,25 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
         }
         return false;
       },
-      // 列表首位插入脱离横幅，下方房间卡片列表占满剩余高度
+      // 列表首位插入脱离横幅，下方房间卡片列表占满剩余高度。
+      // 玻璃态搜索框已上提到页面 Stack 的浮层（内容从它底下滚过，玻璃才有
+      // 东西可折射），这里不再占一行；顶部内衬已把搜索行高度算进去。
       child: Column(
         children: [
-          // 广场搜索框（仅广场 Tab 展示）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: TextField(
-              contextMenuBuilder: buildAppTextContextMenu,
-              decoration: const InputDecoration(
-                hintText: '搜索房间名 / 房主 / 正在播放',
-                isDense: true,
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder(),
-              ),
-              onChanged: (v) => setState(() => _searchQuery = v.trim()),
+          if (!appBarFloats(context))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: _buildSearchField(),
             ),
-          ),
-          ?detachBanner,
+          // 脱离横幅在浮层态需要避开浮顶栏（body 从 y=0 起），
+          // 非浮层态保持原来的紧贴布局。
+          if (appBarFloats(context) && detachBanner != null)
+            Padding(
+              padding: EdgeInsets.only(top: _glassTopInset(context)),
+              child: detachBanner,
+            )
+          else
+            ?detachBanner,
           Expanded(
             child: filteredRooms.isEmpty
                 // 搜索过滤后无结果：轻提示（保留搜索框便于修改关键词）
@@ -344,6 +617,9 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
                       outerRadius: 20,
                       innerRadius: 6,
                       gap: 3,
+                      // 顶部内衬放在**列表内部**：滚动时首项上移，从浮层玻璃
+                      // 背后经过，prism 才能折射到真实卡片（同 favorites 页）。
+                      listPadding: EdgeInsets.only(top: _glassTopInset(context)),
                       // 房间行的触觉不走 m3e（它的 haptic 只经 m3e_haptics 原生通道，
                       // 只能被「滑块调节」闸门整体拦下），改由 Dart 侧声明为 listItem。
                       haptic: M3EHapticFeedback.none,
@@ -411,12 +687,16 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
     final rooms = provider.myRooms;
     final detachBanner = _buildDetachBanner(provider);
     if (provider.loadingMyRooms && rooms.isEmpty) {
-      return const Center(child: M3ELoadingIndicator());
+      return Padding(
+        padding: EdgeInsets.only(top: _glassTopInset(context)),
+        child: const Center(child: M3ELoadingIndicator()),
+      );
     }
     if (rooms.isEmpty) {
       final cs = Theme.of(context).colorScheme;
       return ListView(
         children: [
+          SizedBox(height: _glassTopInset(context)),
           ?detachBanner,
           const SizedBox(height: 100),
           Icon(Icons.meeting_room_outlined, size: 64, color: cs.outline),
@@ -461,6 +741,8 @@ class _ListenTogetherPageState extends State<ListenTogetherPage> {
               outerRadius: 20,
               innerRadius: 6,
               gap: 3,
+              // 顶部内衬放在列表内部，内容可从浮层玻璃背后滚过（同广场 Tab）。
+              listPadding: EdgeInsets.only(top: _glassTopInset(context)),
               // 同上：房间行触觉由 Dart 侧按 listItem 发出
               haptic: M3EHapticFeedback.none,
               onTap: (index) => _openRoomAt(rooms, index),
@@ -489,78 +771,134 @@ Widget _tvFocusableButton(VoidCallback? action, Widget child) {
 
 /// 底部固定的操作按钮栏：与列表互不遮挡。
 /// 左侧主操作「创建房间」，右侧次操作「房间号加入」（托盘弹出）。
-class _CreateRoomBar extends StatelessWidget {
+class _CreateRoomBar extends StatefulWidget {
   final VoidCallback onCreate;
   final VoidCallback onJoin;
 
   const _CreateRoomBar({required this.onCreate, required this.onJoin});
 
   @override
+  State<_CreateRoomBar> createState() => _CreateRoomBarState();
+}
+
+class _CreateRoomBarState extends State<_CreateRoomBar> {
+  @override
   Widget build(BuildContext context) {
     // 背景交给 Scaffold：背景图模式下全局 theme 已把 scaffoldBackgroundColor
     // 置为透明，底部栏若自带 `cs.surface` 不透明打底会挡住自定义壁纸
     // （与其它页面底部栏口径不一致）。按钮自带容器色，无需再打底。
-    return Material(
-      type: MaterialType.transparency,
-      child: SafeArea(
-        top: false,
-        child: Center(
-          // 横屏/平板下与列表同一限宽，视觉对齐
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: _kSquareMaxWidth),
-            child: Padding(
-              // 底部留足高度，避免按钮贴边误触全面屏手势
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
-              child: Row(
-                children: [
-                  // 左右等宽：创建房间与房间号加入同为一级操作
-                  // tv: M3E 按钮不带焦点节点，TV 下包成 DpadFocusable 才能选中。
-                  // 点击仍走按钮自身的 onPressed（内层手势优先于外层
-                  // DpadFocusable 的 GestureDetector），onSelect 只服务 OK 键。
-                  Expanded(
-                    child: _tvFocusableButton(
-                      onCreate,
-                      M3EFilledButton(
-                        onPressed: onCreate,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: const [
-                            Icon(Icons.add),
-                            SizedBox(width: 8),
-                            Text('创建房间'),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _tvFocusableButton(
-                      onJoin,
-                      M3EOutlinedButton(
-                        onPressed: onJoin,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: const [
-                            Icon(Icons.dialpad, size: 18),
-                            SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                '房间号加入',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+    //
+    // 关键：底部遮挡高度必须**跟着底栏收起动画逐帧变化**。
+    // 从 LaunchPad 进入本页时它是二级路由，navbar 会收起（500ms）——悬浮胶囊
+    // 逐帧下沉。若只在 build 里取 `floatingPlayerBottomAvoidance` 快照，整页
+    // 又不订阅收起动画，按钮就会停在「navbar 还在」时的满抬升位，看着被抬高。
+    // 这里与 MiniPlayer 的净空层同款：订阅 collapse 逐帧源，只有最内层 Padding
+    // 随帧重建，按钮子树作为 child 跨帧复用。
+    final collapse = BottomChromeScope.collapseStateOf(context).animation ??
+        const AlwaysStoppedAnimation<double>(1.0);
+    return AnimatedBuilder(
+      animation: Listenable.merge([collapse, kLiquidGlassEnabled]),
+      builder: (context, child) {
+        // 关键：此函数内部读的是 `chrome.animation?.value`（逐帧源），
+        // 放在 AnimatedBuilder 里就会随收起动画每帧重算；宽屏同排等既有口径
+        // 也一并保留，不在这里重解一遍几何。
+        final glassRaise = floatingPlayerBottomAvoidance(context);
+        return Material(
+          type: MaterialType.transparency,
+          child: SafeArea(
+            top: false,
+            child: Center(
+              // 横屏/平板下与列表同一限宽，视觉对齐
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: _kSquareMaxWidth),
+                child: Padding(
+                  // 底部留足高度，避免按钮贴边误触全面屏手势；再叠加胶囊抬升。
+                  padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + glassRaise),
+                  child: child!,
+                ),
               ),
             ),
           ),
-        ),
+        );
+      },
+      // 按钮子树跨帧缓存：逐帧只更新上面的 Padding，不重建玻璃按钮。
+      child: Row(
+        children: [
+          // 左右等宽：创建房间与房间号加入同为一级操作
+          // tv: M3E 按钮不带焦点节点，TV 下包成 DpadFocusable 才能选中。
+          // 点击仍走按钮自身的 onPressed（内层手势优先于外层
+          // DpadFocusable 的 GestureDetector），onSelect 只服务 OK 键。
+          Expanded(
+            child: _tvFocusableButton(
+              widget.onCreate,
+              kLiquidGlassSupported && kLiquidGlassEnabled.value
+                  ? GlassPillButton(
+                      onPressed: widget.onCreate,
+                      primary: true,
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.add),
+                          SizedBox(width: 8),
+                          Text('创建房间'),
+                        ],
+                      ),
+                    )
+                  : M3EFilledButton(
+                      onPressed: widget.onCreate,
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.add),
+                          SizedBox(width: 8),
+                          Text('创建房间'),
+                        ],
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: _tvFocusableButton(
+              widget.onJoin,
+              kLiquidGlassSupported && kLiquidGlassEnabled.value
+                  ? GlassPillButton(
+                      onPressed: widget.onJoin,
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.dialpad, size: 18),
+                          SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              '房间号加入',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : M3EOutlinedButton(
+                      onPressed: widget.onJoin,
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.dialpad, size: 18),
+                          SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              '房间号加入',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }

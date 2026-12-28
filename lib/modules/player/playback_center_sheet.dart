@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
 
@@ -14,6 +14,8 @@ import '../../core/theme/app_dimens.dart';
 import '../../core/utils/app_toast.dart';
 import '../../data/models/song.dart';
 import '../../providers/player_provider.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_sheet.dart';
 import '../../widgets/player_volume_slider.dart';
 import 'audio_quality_dialog.dart';
 import 'dlna_cast_sheet.dart';
@@ -32,7 +34,7 @@ Future<void> showPlaybackCenterSheet(
   String? mvUrl,
   String? mvTitle,
 }) {
-  return showM3EModalBottomSheet<void>(
+  return showGlassM3EModalSheet<void>(
     context: context,
     isScrollControlled: true,
     // 与「更多」菜单一致：实色底，避免压在封面/壁纸上时内容难辨。
@@ -119,26 +121,13 @@ class _PlaybackCenterSheetState extends State<PlaybackCenterSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
     final PlayerProvider player = context.read<PlayerProvider>();
     return SafeArea(
       top: false,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // MD3E 拖拽把手（与「界面设置」二级菜单同一形态）
-          Container(
-            width: 32,
-            height: 4,
-            margin: const EdgeInsets.only(
-              top: AppSpacing.md,
-              bottom: AppSpacing.xs,
-            ),
-            decoration: BoxDecoration(
-              color: cs.outline.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
+          // 把手由玻璃 pane 提供，这里不再自绘。
           Padding(
             padding: const EdgeInsets.fromLTRB(
               AppSpacing.lg,
@@ -252,7 +241,8 @@ class PlaybackOutputTab extends StatelessWidget {
     this.selectOutputDevice = WindowsAudioOutputDeviceService.selectDevice,
   });
 
-  /// 系统是否有输出切换器（Android 14+）；false 时整行隐藏。
+  /// 当前 ROM 是否有可用的系统播控面板入口（原生侧按厂商 / SDK 自适应判定）；
+  /// false 时整行隐藏。
   final bool switcherSupported;
   final VoidCallback onMoreDevices;
 
@@ -522,7 +512,7 @@ class _UsbExclusiveTrayRowState extends State<UsbExclusiveTrayRow> {
                       ],
                     ),
                   ),
-                  Switch(
+                  AppSwitch(
                     value: enabled,
                     // 未连接（或操作中）置灰；点开关区域不进二级页。
                     onChanged: (!connected || _loading)
@@ -745,8 +735,8 @@ class _WindowsOutputDeviceSectionState
 
 /// 面板底部的音质档位：与音质弹窗同源（[kPlayerAudioQualities] + 短标签）。
 ///
-/// [locked] = 本地歌曲：档位只读（实际音质由文件码率决定，切了也没用），
-/// 与旧音质胶囊「本地歌曲屏蔽点击」是同一条口径。
+/// [locked] = 本地歌曲：档位置灰只读（实际音质由文件码率决定，切了也没用），
+/// 顶栏音质格本身仍可点开面板用于投屏/音量。
 class PlaybackQualitySection extends StatelessWidget {
   const PlaybackQualitySection({
     super.key,
@@ -792,35 +782,33 @@ class PlaybackQualitySection extends StatelessWidget {
           const SizedBox(height: AppSpacing.sm),
           // 与设置页「失去音频焦点时」同款：横排 + xs + 紧凑密度，文字过长省略。
           // 四档在 360dp 窄屏上也放得下（超宽时组件自己改成横向滚动）。
-          AbsorbPointer(
-            absorbing: locked,
-            child: M3EToggleButtonGroup(
-              direction: Axis.horizontal,
-              size: M3EButtonSize.xs,
-              density: M3EButtonGroupDensity.compact,
-              semanticLabel: '音质',
-              selectedIndex: locked || index < 0 ? null : index,
-              onSelectedIndexChanged: (int? picked) {
-                if (locked ||
-                    picked == null ||
-                    picked < 0 ||
-                    picked >= qualities.length) {
-                  return;
-                }
-                onSelected(qualities[picked]);
-              },
-              actions: [
-                for (final AudioQuality quality in qualities)
-                  M3EToggleButtonGroupAction(
-                    label: Text(
-                      audioQualityShortLabel(quality),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      softWrap: false,
-                    ),
+          M3EToggleButtonGroup(
+            direction: Axis.horizontal,
+            size: M3EButtonSize.xs,
+            density: M3EButtonGroupDensity.compact,
+            semanticLabel: '音质',
+            selectedIndex: locked || index < 0 ? null : index,
+            onSelectedIndexChanged: (int? picked) {
+              if (locked ||
+                  picked == null ||
+                  picked < 0 ||
+                  picked >= qualities.length) {
+                return;
+              }
+              onSelected(qualities[picked]);
+            },
+            actions: [
+              for (final AudioQuality quality in qualities)
+                M3EToggleButtonGroupAction(
+                  enabled: !locked,
+                  label: Text(
+                    audioQualityShortLabel(quality),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    softWrap: false,
                   ),
-              ],
-            ),
+                ),
+            ],
           ),
         ],
       ),

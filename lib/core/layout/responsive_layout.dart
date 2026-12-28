@@ -1,20 +1,35 @@
 import 'package:dpad/dpad.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart' show RenderProxyBox;
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
+// prism 的公开 barrel（prism_ui.dart）不导出 Glyph 体系，图标 widget 只能从
+// icons/glyph_icon.dart 取（与 glass_tab_glyphs.dart 的 Glyph 同理）。
+import 'package:prism_ui/icons/glyph_icon.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:provider/provider.dart';
 
 import '../build_flags.dart';
+import '../platform_capabilities.dart';
 import 'bottom_chrome_dimens.dart';
+import 'bottom_chrome_frost.dart';
 import 'bottom_chrome_scope.dart';
 import 'bottom_chrome_sink.dart';
+import '../glass/glass_mode.dart';
+import '../glass/glass_style.dart';
+import '../glass/glass_tab_glyphs.dart';
+import '../navigation/predictive_back_style.dart';
 import '../theme/motion_constants.dart';
+import 'glass_dock_raise.dart';
+import 'glass_sink_row.dart';
+import 'glass_wide_row.dart';
 import 'tv_nav_focus_bridge.dart';
 
 import '../utils/app_haptics.dart';
 import '../../providers/device_provider.dart';
+import '../../providers/tab_config_provider.dart';
 import '../../providers/theme_provider.dart';
+import '../../widgets/glass/glass_controls.dart';
 
 enum ScreenType { compact, medium, expanded }
 
@@ -27,13 +42,29 @@ const double twoPaneBreakpoint = 1000;
 /// 底栏（竖屏 NavigationBar）收起 / 展开时长。
 ///
 /// 与「二级页面 push/pop」转场同时开始（路由变化经 post-frame 上报、比转场
-/// 晚不到一帧）、比它略短：底栏先让位、页面再落位，读起来才不乱。
+/// 晚不到一帧）。
 ///
 /// 这是一次性**转场**动画，与 AGENTS §10 约束的"常驻循环动效"不是一类
-/// （同 `_CapsuleBounce` 的回弹、`SecondaryMiniPlayer._morph` 的弹簧），
+/// （同 `_CapsuleBounce` 的弹簧、`SecondaryMiniPlayer._morph` 的弹簧），
 /// 因此用 AnimationController 合规；而展开播放页时跟着手指走的那部分挂在既有
 /// `playerExpansion` 帧源上（见 `BottomChromeSink`），不新增 Ticker / Timer。
-const Duration kBottomChromeToggleDuration = Duration(milliseconds: 260);
+///
+/// **2026-11-28 由 260ms 放宽到 500ms**（用户反馈「动画太快」）。横屏玻璃形态下
+/// 胶囊要走一段很长的横向行程（Pad 横屏可达 650dp+），260ms 内跑完读起来是
+/// 「啪一下到位」，缓入与回弹都没有呼吸空间。
+///
+/// **连带影响**：交棒飞行窗口按它校准（`resolveMorphFlightDuration` =
+/// 转场 + 本时长 + 2 帧容差），本常量变长后窗口自动顺延，不需要另改 —— 但
+/// **绝不能只改窗口不改这里**，否则真身在窗口关闭时还没落定、交棒会跳。
+const Duration kBottomChromeToggleDuration = Duration(milliseconds: 500);
+
+/// prism `NavigationDock` 外层预留的投影空间（dp）。
+///
+/// Dock 的根盒子高度 = `8 + NavigationDock.heightOf + max(21, 手势条)`：
+/// 顶上 8dp 是给它柔和投影留的位（库内私有 `_shadowRoom`，未导出）。
+/// 玻璃底栏的槽位高度必须按这个完整高度给，否则 `BottomChromeSlot` 的硬裁
+/// 会切掉底部 8dp、把「底边距 = max(21, 手势条)」压成 13dp。
+const double _kDockShadowRoom = 8.0;
 
 /// 滚动跟手收起的**松手吸附**时长。
 ///
@@ -47,10 +78,20 @@ const Duration kScrollCollapseSettleDuration = Duration(milliseconds: 180);
 bool usesNavigationRail(double width) => width >= compactBreakpoint;
 bool usesTwoPane(double width) => width >= twoPaneBreakpoint;
 
-/// 横屏 NavigationRail 槽位宽的默认档（首次实测回填前的占位，与
-/// `_ResponsiveScaffoldState._railWidth` 的初值同源；rail 实际宽随文字档位由
-/// [_MeasureWidth] 实测，见 [navigationRailReservedWidth]）。
-const double kNavigationRailDefaultWidth = 96.0;
+/// 横屏 NavigationRail 在「仅图标」模式下的槽位宽。
+///
+/// 原先固定 96dp，手机横屏上留白过多；56dp 为设置增量 0 时的手机默认宽，
+/// 可容纳 40dp 选中胶囊与 24dp 图标，并比最初的 48dp 多 8dp 呼吸空间。
+const double kNavigationRailIconOnlyWidth = 56.0;
+
+/// 横屏 NavigationRail 显示文字时的槽位宽（保留原尺寸，避免标签挤压/溢出）。
+const double kNavigationRailLabeledWidth = 96.0;
+
+/// 横屏 rail 选中胶囊宽（仅 rail 使用；底部 NavigationBar 仍为 64dp）。
+const double kNavigationRailIndicatorWidth = 40.0;
+
+/// 横屏 NavigationRail 槽位宽的默认档（首次布局回填前的占位）。
+const double kNavigationRailDefaultWidth = kNavigationRailLabeledWidth;
 
 /// 横屏 rail 与内容区之间的分隔线占位宽（`VerticalDivider(thickness: 1,
 /// width: 1)`，见 `_buildRailLayout`）。
@@ -78,6 +119,14 @@ double navigationRailReservedWidth =
 /// builder 首帧写入后与在场事实一致）。
 double navigationRailVisibleInset = 0.0;
 
+/// 液态玻璃悬浮 Dock 的槽位高度（dp），由 [_buildGlassDock] 逐次构建写入。
+///
+/// 悬浮播放器挂在 body 内，量不到 Scaffold 底栏槽位的真实几何（body 的
+/// `MediaQuery.padding.bottom` 在底栏收起动画里会跟着变，且 Dock 高度还含
+/// 21dp 边距与 8dp 投影空间）。由 Dock 自己写入、播放器直接读，两边同一份数值，
+/// 胶囊才能稳定停在 Dock 上方而不是压在它身上。
+double glassDockSlotHeight = 0.0;
+
 ScreenType getScreenType(double width) {
   if (width < compactBreakpoint) return ScreenType.compact;
   if (width < expandedBreakpoint) return ScreenType.medium;
@@ -99,6 +148,30 @@ bool isPadLayout(BuildContext context) {
     case DeviceType.pad:
       return true;
   }
+}
+
+/// 是否启用手机专属的窄横屏 rail。
+///
+/// [isPad] 由 [isPadLayout] 按有效视口和用户覆盖设置计算；车机单独排除，
+/// 因为车机可能复用手机的设备类型设置，却仍属于大屏/面板布局。
+bool shouldUseCompactPhoneRail({
+  required bool isAndroid,
+  required bool isTv,
+  required bool isLandscape,
+  required bool isPad,
+  required DeviceType deviceType,
+  required bool carModeActive,
+}) {
+  final phoneLayout = switch (deviceType) {
+    DeviceType.phone => true,
+    DeviceType.pad => false,
+    DeviceType.auto => !isPad,
+  };
+  return isAndroid &&
+      !isTv &&
+      isLandscape &&
+      phoneLayout &&
+      !carModeActive;
 }
 
 /// 桌面外壳（侧栏 + 顶部工具栏）总开关。
@@ -133,6 +206,15 @@ final ValueNotifier<bool> kSecondaryPlayerEnabled = ValueNotifier<bool>(false);
 /// pageTransitionsTheme 的 Android builder。
 /// 与 [kDesktopModeEnabled] / [kSecondaryPlayerEnabled] 同放一处便于查找。
 final ValueNotifier<bool> kPredictiveBackEnabled = ValueNotifier<bool>(false);
+
+/// 预测性返回手势跟手动画风格判定源。
+///
+/// 与 [kPredictiveBackEnabled] 同生命周期：冷启动由 `lib/app.dart` 载入持久化值，
+/// 设置页运行时写回；主题据此构建 Android 预测性返回转场 builder。
+final ValueNotifier<PredictiveBackAnimationStyle> kPredictiveBackAnimationStyle =
+    ValueNotifier<PredictiveBackAnimationStyle>(
+      PredictiveBackAnimationStyle.classic,
+    );
 
 /// 歌单封面连贯过渡（列表卡片封面 → 歌单详情页头封面的共享元素飞行）总开关。
 ///
@@ -297,6 +379,25 @@ final ValueNotifier<bool> kHideNavBarOnSecondaryPages =
 final ValueNotifier<bool> kNavBarScrollCollapseEnabled =
     ValueNotifier<bool>(false);
 
+/// 播放条是否在主界面纵向滚动时**下沉到屏幕底部**（**默认 true = 开启**）。
+///
+/// **只在液态玻璃下生效**（`kLiquidGlassSupported && kLiquidGlassEnabled`）：
+/// 非玻璃形态的底部常驻条不参与本开关，行为与改动前一致。
+///
+/// 开启后：手指向上滑时玻璃 Dock 跟手收起，悬浮胶囊随之一路沉到屏幕底部
+/// （胶囊槽位 `bottomOffset = max(dockRaise, safeBottom)`，`dockRaise` 随收起
+/// 进度连续衰减到 0），两端补出「当前页 / 我的」两颗圆钮；向下滑 / 回顶时整体
+/// 回升还原。
+///
+/// **与 [kNavBarScrollCollapseEnabled] 的关系**：两者任一为真都会启用底栏的
+/// 滚动跟手收起（见 [ResponsiveScaffold] 的 `scrollCollapseEnabled` 入参），
+/// 设置页与冷启动播种保证两者不会同时为真。**但胶囊是否跟随下沉不再取决于本
+/// 开关**：玻璃态下胶囊跟随的是 Dock 的实际收起进度（谁触发的都一样），否则
+/// 用旧开关触发收起时 Dock 沉走了、胶囊却停在原位，底部空出一大块
+/// （2026-12-11 报障）。
+final ValueNotifier<bool> kMiniPlayerScrollSinkEnabled =
+    ValueNotifier<bool>(true);
+
 /// 把「路由转场收起」与「滚动跟手收起」合成一条逐帧收起进度：**逐帧取较大值**。
 ///
 /// 两位写入者互不覆盖 —— 任一方向在位就按它的进度渲染底栏，于是
@@ -393,7 +494,13 @@ final ValueNotifier<SecondaryPlayerDockSide> kSecondaryPlayerDock =
 /// - 开启 → 恒返回 true，无论横竖屏都用桌面外壳。
 ///
 /// 保留 [context] 形参仅为兼容既有调用点签名。
-bool isDesktopLayout(BuildContext context) => kDesktopModeEnabled.value;
+///
+/// 液态玻璃模式优先于桌面外壳：玻璃底栏是底部悬浮 Dock，桌面外壳（侧栏）与
+/// 悬浮播放器宿主都按「非桌面」分支走，否则平板上开了桌面布局会既没有 Dock、
+/// 也没有悬浮播放器。
+bool isDesktopLayout(BuildContext context) =>
+    kDesktopModeEnabled.value &&
+    !(kLiquidGlassSupported && kLiquidGlassEnabled.value);
 
 /// 按容器**局部宽度**推导网格列数（计划 4.7 宽屏密度）。
 ///
@@ -489,6 +596,39 @@ class ResponsiveScaffold extends StatefulWidget {
   /// 下不计入 padding 的那部分）；非车机路径恒 false，布局零变化。
   final bool reserveBottomInRail;
 
+  /// 仅手机横屏启用窄 rail（默认 56dp + 40dp 胶囊）。
+  ///
+  /// 默认 false：Windows、Pad、车机/大屏与 TV 继续使用原 96dp rail 和 64dp
+  /// 胶囊。调用方负责结合平台、设备类型与车机状态判定，布局层不自行按宽度
+  /// 猜测，避免把大屏窗口误判成手机。
+  final bool compactPhoneRail;
+
+  /// 在当前平台默认 rail 宽度上的增量（dp），0 = 默认。
+  final double railWidthAdjustment;
+
+  /// 测试注入用；null 时按真实平台选择 Android / 便携版范围。
+  final bool? railWidthAdjustmentIsAndroid;
+
+  /// 玻璃**宽屏同排**形态下，当前是否真的渲染悬浮胶囊（有歌 + 非车机）。
+  ///
+  /// 只影响 `_buildGlassDock` 的横向布点：有胶囊时 Dock 让出左侧一段、整组居中
+  /// （见 `glass_wide_row.dart`）；没胶囊时 Dock 独占一行、按自身自然宽居中，
+  /// 不留下半行空白。竖屏 / 非玻璃恒不参与。
+  final bool glassWideRowCapsulePresent;
+
+  /// 毛玻璃底栏（底部导航栏 + 常驻 MiniPlayer 合成一条模糊栏）的常驻条子树。
+  ///
+  /// 仅当 [bottomChromeBlurActive] 成立且处于常驻条形态时由 `app.dart` 传入；
+  /// 非 null 即表示走毛玻璃底栏：
+  /// - 紧凑布局：本子树移入 `Scaffold.bottomNavigationBar` 顶部与导航栏合并，
+  ///   `extendBody: true`，页面内容从栏下穿过并被真实模糊（见
+  ///   `bottom_chrome_frost.dart`）；调用方传入的 `body` 此时只剩页面本体。
+  /// - 横屏 rail 布局（宽屏命中 rail，没有底部导航栏）：回落为「页面 + 本子树」
+  ///   上下排列，与未开启毛玻璃时结构一致，不启用模糊。
+  ///
+  /// null = 走原有布局，逐像素不变。
+  final Widget? bottomChromeLeading;
+
   const ResponsiveScaffold({
     super.key,
     required this.destinations,
@@ -507,6 +647,11 @@ class ResponsiveScaffold extends StatefulWidget {
     this.scrollCollapseEnabled = false,
     this.useFullWidthForBreakpoint = false,
     this.reserveBottomInRail = false,
+    this.compactPhoneRail = false,
+    this.railWidthAdjustment = 0,
+    this.railWidthAdjustmentIsAndroid,
+    this.glassWideRowCapsulePresent = false,
+    this.bottomChromeLeading,
   });
 
   @override
@@ -578,11 +723,26 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   /// 尺寸修正、下拉刷新的回弹）：只有真手指拖动才应该推动底栏。
   bool _scrollDragActive = false;
 
-  /// 滚动跟手是否生效（compact 分支 + 开关打开 + 非 TV + 非横屏 rail）。
+  /// 滚动跟手是否生效（compact 分支 + 开关打开 + 非 TV + **竖屏**）。
   ///
   /// 三处消费（监听器挂载、[_applyScrollDelta] 早退、吸附目标解算）必须
   /// **同一判据**，故收口成 getter，不要在调用点各写一份条件。
-  bool get _scrollCollapseActive => widget.scrollCollapseEnabled && !kTvBuild;
+  ///
+  /// **只认竖屏**：横屏下底栏是贴底的一行（玻璃同排形态里它还与悬浮播放器
+  /// 并排），页面上下滚动的语义完全变了 —— 滚动收起是「竖屏内容优先」的产物，
+  /// 横屏照做只会让底栏无缘无故消失。用户实测反馈（2026-11-27）：开关打开时
+  /// 横屏也必须保持底栏常驻。判据取 [MediaQuery.orientationOf]
+  /// （`width > height` 即 landscape），与玻璃同排的判据同源。
+  ///
+  /// **底栏已被转场收起时不参与**（`hideNavigation`，即二级页面 / 沉浸态）：
+  /// 那时坞位本来就没了，再叠一层滚动收起只会让胶囊被推到底、还冒出下沉行的
+  /// 补位圆钮（用户 2026-12-11：二级页面不需要播放条下沉为胶囊）。进度会被
+  /// [didChangeDependencies] / [didUpdateWidget] 的复位分支清回 0。
+  bool get _scrollCollapseActive =>
+      widget.scrollCollapseEnabled &&
+      !widget.hideNavigation &&
+      !kTvBuild &&
+      MediaQuery.orientationOf(context) != Orientation.landscape;
 
   /// 横屏侧栏的滑出动画控制器/曲线（与竖屏底栏同规格、独立驱动，理由见
   /// initState 注释）。
@@ -590,10 +750,17 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   late final Animation<double> _railHideCurve;
 
   /// NavigationRail 的实测宽度（滑出槽位按它收缩）。由 [_MeasureWidth] 在
-  /// 首次布局时回填，兜底 96 = M3 rail 带 label 的默认宽；实测不触发
-  /// setState——槽位宽度在 AnimatedBuilder builder 内逐帧重读字段，量到
-  /// 新值自动生效。
+  /// 首次布局时回填，初始/兜底值见 [kNavigationRailDefaultWidth]；切换标签
+  /// 模式时按是否仅图标重置基准。实测不触发 setState——槽位宽度在
+  /// AnimatedBuilder builder 内逐帧重读字段，量到新值自动生效。
   double _railWidth = kNavigationRailDefaultWidth;
+
+  /// 当前标签模式下、未加用户增量的 rail 实测宽。null 表示等待首次测量；
+  /// 用户调整宽度时复用它，保证「0 = 平台默认」不是写死的近似值。
+  double? _railBaseWidth;
+  NavigationRailLabelType? _railLabelType;
+  bool? _railNarrowPhone;
+  double _railWidthAdjustment = 0;
 
   /// tv: 导航项焦点节点池，两个变体各一份（icon / selectedIcon），
   /// 在本 State 生命周期结束时统一 dispose。理由见 [_tvWrapNavIcon]。
@@ -606,6 +773,31 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   /// 没有 selectedIcon 变体，故不像 [_tvWrapNavIcon] 那样分双池。
   /// 理由与释放同 [_navNodes]。
   final Map<int, FocusNode> _navItemNodes = {};
+
+  /// 缓存的底栏 widget（**跨帧复用同一实例**）。
+  ///
+  /// 为什么必须缓存：[_buildCompactLayout] 由 `AnimatedBuilder(_collapse)` 逐帧
+  /// 调用，若每帧现造一个 `NavigationBar`，则它内部的主题查表、Material、
+  /// 5 个 destination 的 `_NavigationDestinationBuilder` / `InkWell` / 指示器
+  /// 动画全部逐帧重建 —— 实测（极简 body、排除页面成本）**增量 9.12ms/帧**，
+  /// 与「跟手要满帧」直接冲突。
+  ///
+  /// 缓存键 = 底栏内容真正依赖的输入（选中项 / 高度档位 / destinations 列表）。
+  /// 三者不变时返回**同一个 Widget 实例**，`Element.updateChild` 走
+  /// `child.widget == newWidget` 短路，整棵底栏子树不重建；变化时（切 tab、
+  /// 设置页改标签档位、tab 配置变更）照常重建，胶囊回弹 / 选中态动画不受影响。
+  ///
+  /// 隐藏 [kTvBuild]：TV 的导航项每次 build 都要向 [TvNavFocusBridge] 重新登记
+  /// 焦点节点（见 [_tvWrapNavItem]），缓存会跳过登记。TV 本就不参与滚动跟手，
+  /// 这里直接不缓存，行为与改动前逐字节一致。
+  Widget? _cachedNavBar;
+  int? _cachedNavSelectedIndex;
+  double? _cachedNavBarHeight;
+  List<NavigationDestination>? _cachedNavDestinations;
+
+  /// 缓存命中条件之一：毛玻璃底栏形态（导航栏底色透明与否随它换，不纳入缓存键
+  /// 会在开关切换后拿到不透明的旧实例）。
+  bool? _cachedNavFrost;
 
   /// 实际呈现在屏幕上的底栏收起进度（转场收起 ∨ 滚动跟手收起，逐帧取大）。
   ///
@@ -632,7 +824,7 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     super.dispose();
   }
 
-  /// 每个 tab 胶囊回弹动画的 key（竖屏 NavigationBar 用 icon，横屏
+  /// 每个 tab 胶囊动效的 key（竖屏 NavigationBar 用 icon，横屏
   /// NavigationRail 的 icon / selectedIcon 各占一个 key 槽位）。
   late List<GlobalKey<_CapsuleBounceState>> _bounceKeys;
   late List<GlobalKey<_CapsuleBounceState>> _selectedBounceKeys;
@@ -700,12 +892,11 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
-    // 转屏进横屏（rail 布局）：竖屏那位的跟手收起失去载体（compact 分支不再构建、
+    // 转屏进横屏 / 开关关闭：竖屏那位的跟手收起失去载体（compact 分支不再构建、
     // 监听器不再挂载），进度若不归零，转回竖屏时底栏会带着「上次滚动的收起态」
     // 凭空消失。MediaQuery 变化会走到这里（[_reduceMotion] 已依赖它），是转屏
     // 唯一稳定的复位时机 —— 不能放在 build 里（写 notifier 会触达监听方）。
-    if (!_scrollCollapseActive ||
-        usesNavigationRail(MediaQuery.sizeOf(context).width)) {
+    if (!_scrollCollapseActive) {
       if (_scrollCollapse.value != 0.0) {
         _cancelScrollSettle();
         _settleAnimation = null;
@@ -817,11 +1008,20 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     _scrollCollapse.value = next;
   }
 
-  /// 滚动开始 / 更新的通知入口（只认本层纵向列表）。
+  /// 滚动开始 / 更新的通知入口（只认纵向滚动，嵌套横向滚动不吃）。
   bool _onScrollNotification(ScrollNotification n) {
     if (!_scrollCollapseActive) return false;
-    if (n.depth != 0) return false; // 只认本层列表，不吃嵌套列表的通知
     if (n.metrics.axis != Axis.vertical) return false;
+    // 不能按 [ScrollNotification.depth] == 0 过滤：depth 统计的是冒泡路线经过的
+    // **Viewport** 个数，而 TabBarView/PageView 这类横分页器本身就是一个 Viewport，
+    // 夹在「tab 内纵向列表 → 壳层监听」中间，会把页面的纵向滚动通知一律抬成
+    // depth=1。按 depth 过滤会让我的收藏 / 本地音乐 / 搜索等一切以 TabBarView 为
+    // 主体的主界面永远收不起底栏（2026-11-20 用户实测反馈）。
+    //
+    // 分页器**自身**的翻页通知 metrics.axis 恒为横向，在上面的 axis 判定处已被拦下；
+    // 卡片内嵌的横向轮播同理。所以这里只管纵向：页面主体纵向滚动跟手收起，
+    // 嵌套纵向列表同样计入浏览位移（位移方向仍由 [_applyScrollDelta] 的到顶/
+    // clamp 语义兜底，不会反向推动底栏）。
     if (n is ScrollStartNotification) {
       // dragDetails 非空 = 手指拖动起手；空 = 程序化滚动/惯性延续，不重置状态。
       if (n.dragDetails != null) _scrollDragActive = true;
@@ -868,10 +1068,15 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   /// **50% 是唯一判据**，不看甩动速度：本机制的收起量已经由手指 1:1 给足，
   /// 引入速度预测会在「滑一点就松手」时把底栏甩走，与跟手直觉冲突。
   /// 「减弱动态效果」下直接落端点，不播吸附。
-  void _settleScrollCollapse() {
+  ///
+  /// [forceTarget] 非空时改用它（调用方已定好去向），其余完全同一条通道 ——
+  /// 下沉行左圆钮的「还原导航栏」就走这里（见 [_handleSinkButtonTap]），
+  /// 于是 Dock 回场 / 胶囊上抬 / 内收放开 / 圆钮淡出都是**滚动那一位**逐帧倒放，
+  /// 读起来就是上划的倒放而不是硬切。
+  void _settleScrollCollapse({double? forceTarget}) {
     if (!_scrollCollapseActive) return;
     final double current = _scrollCollapse.value;
-    final double target = current >= 0.5 ? 1.0 : 0.0;
+    final double target = forceTarget ?? (current >= 0.5 ? 1.0 : 0.0);
     if (current == target) return;
     if (_reduceMotion) {
       _scrollCollapse.value = target;
@@ -892,8 +1097,8 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     _scrollSettle.forward();
   }
 
-  /// 点击 destination 完成后的统一入口：先触发该 tab 胶囊自驱动的水平
-  /// 超出回弹（点击已选中项时），再转发原生选择回调（不改变原有切换行为；
+  /// 点击 destination 完成后的统一入口：先触发该 tab 胶囊的按压脉冲
+  /// （点击已选中项时），再转发原生选择回调（不改变原有切换行为；
   /// 切换选中项时胶囊由 _CapsuleBounce 的 didUpdateWidget 自动播放）。
   /// 选择类震动（EFFECT_TICK）：竖屏 NavigationBar / 横屏 NavigationRail 共用。
   void _handleDestinationSelected(int index) {
@@ -973,7 +1178,7 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     required Widget child,
   }) {
     if (!kTvBuild) return child;
-    // 节点复用禁忌同 [_tvWrapNavIcon]：本层由 AnimatedBuilder(_chromeHideCurve)
+    // 节点复用禁忌同 [_tvWrapNavIcon]：本层由 AnimatedBuilder(_collapse)
     // 逐帧重建，每次 build 新建 FocusNode 会逐帧泄漏且节点身份每帧变化
     // （收起动画期间焦点丢失）。竖屏整项只有一个变体，按项池化进
     // [_navItemNodes]，随本 State dispose 统一释放。
@@ -996,9 +1201,17 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     // 底栏收起进度是**逐帧**量：槽位高度、底栏下沉、播放条净空口径、body 底部
     // 安全区补偿四处都读它，因此整层按帧重建。`widget.body` / `compactBody` 是
     // 跨帧不变的实例，页面子树不会跟着重建。
+    //
+    // 液态玻璃开关一并作为动画源：切换时本层立即重建，底栏形态（Material
+    // NavigationBar ↔ prism Dock）与横屏 rail 判定同帧换过去。
     return AnimatedBuilder(
-      animation: _collapse,
+      // 逐帧源是合并进度 [_collapse]（转场 ∨ 滚动跟手）；玻璃开关一并作为重建
+      // 触发：切换时本层立即重建，底栏形态（Material NavigationBar ↔ prism
+      // Dock）与横屏 rail 判定同帧换过去。
+      animation: Listenable.merge([_collapse, kLiquidGlassEnabled]),
       builder: (BuildContext context, Widget? _) {
+        // 玻璃模式只用于底部悬浮底栏：开启时不切横屏 rail（Dock 是底部形态）。
+        final bool glass = kLiquidGlassSupported && kLiquidGlassEnabled.value;
         final double collapse = _collapse.value;
         return LayoutBuilder(
           builder: (BuildContext context, BoxConstraints constraints) {
@@ -1008,7 +1221,12 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
                 widget.useFullWidthForBreakpoint
                     ? MediaQuery.sizeOf(context).width
                     : constraints.maxWidth;
-            final bool rail = usesNavigationRail(breakpointWidth);
+            final bool rail = !glass && usesNavigationRail(breakpointWidth);
+            // 先建布局（Dock 分支会回填 [glassDockSlotHeight]），再算圆钮几何。
+            final Widget layout = rail
+                ? _buildRailLayout(getScreenType(breakpointWidth))
+                : _buildCompactLayout();
+            final List<Widget>? sinkButtons = _buildGlassSinkButtons();
             return BottomChromeScope(
               // 坞位存在性：收起动画期间底栏仍在槽位里（collapse < 1），
               // 播放条据此把净空口径线性过渡（见 BottomChromeScope 的说明）。
@@ -1018,9 +1236,32 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
               // **订阅**（而不是对本 InheritedWidget 建立依赖）—— 后者会让整棵
               // 消费子树逐帧重建。
               collapseProgress: _collapse,
-              child: rail
-                  ? _buildRailLayout(getScreenType(breakpointWidth))
-                  : _buildCompactLayout(),
+              // 只含**滚动跟手**那一位的独立出口：胶囊左右内收 / 只留播放键 /
+              // 补位圆钮都只许由用户上划驱动，进二级页的转场不得触发
+              // （见 glass_sink_row.dart）。
+              //
+              // 胶囊的**竖直**抬升不读这一位，读合并进度：它跟随的是「Dock 到底
+              // 收起了多少」，不管收起是路由转场还是滚动触发的（见
+              // `SecondaryMiniPlayerHost._dockRaiseOf`）。
+              scrollCollapseProgress: _scrollCollapse,
+              // 方向：只服务「胶囊水平回弹包络」（见 glass_wide_row.dart）。
+              // 横屏玻璃形态下本进度只由路由转场驱动（滚动收起在横屏下关掉、
+              // 见 `_scrollCollapseActive`），故方向与底栏显隐目标同源：
+              //   `hideNavigation` 变 true = 底栏要躲开 = 进度递增（去程）；
+              //   变 false = 底栏要回来 = 进度递减（返程）。
+              // 用 `_chromeHide.status` 不行：动画停在端点时它是 dismissed /
+              // completed，与「此刻往哪走」无关。
+              collapseAscending: widget.hideNavigation,
+              // 圆钮挂在 Scaffold **之上**（Stack 的兄弟节点）：Dock 沉出屏幕后
+              // 底栏槽位整段移除，圆钮只能走这条不受槽位影响的层。
+              // **只有玻璃态才包这层 Stack**：非玻璃没有圆钮，子树与改动前逐字节
+              // 相同（玻璃态恒包、类型不随滚动翻转，body 不会被换型重建）。
+              child: glass
+                  ? Stack(
+                      fit: StackFit.loose,
+                      children: <Widget>[layout, ...?sinkButtons],
+                    )
+                  : layout,
             );
           },
         );
@@ -1045,6 +1286,8 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     // 跟手换算的分母：只允许写字段，不 setState（本方法本就逐帧重建，
     // 槽位高在此处即刻可用）。
     _scrollSlotHeight = slotHeight;
+    // 液态玻璃模式：底部换成 prism 悬浮 Dock（槽位高度/内容见 [_buildGlassDock]）。
+    final bool glass = kLiquidGlassSupported && kLiquidGlassEnabled.value;
     final double collapse = _collapse.value;
     // 隐藏判定不能只看进度：恢复方向（reverse）起步的那一帧进度仍是 1.0，
     // 只看进度会让底栏在"第一帧就该重新进树"时仍被判为已隐藏、退化成硬切。
@@ -1056,73 +1299,419 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
     // 交回 Scaffold 自行补（见 _withAnimatedBottomInset 的说明），不会露白边。
     final bool chromeHidden = (collapse >= 1.0 && widget.hideNavigation) ||
         _scrollCollapse.value >= 1.0;
-    return Scaffold(
-      key: _scaffoldKey,
-      appBar: widget.appBar,
-      // body 底部安全区补偿：底栏还在槽位里时 Scaffold 会把 body 的底部 padding
-      // **整段移除**（`removeBottomPadding: bottomNavigationBar != null`），于是
-      // 底栏收起过程中 body 底部 inset 一直是 0，直到槽位被移除那一帧才突然补回
-      // 真实值 —— 那又是一处滞后跳变。这里按收起进度把该 inset 线性补回去；
-      // 两端同样保持包装（见 _withAnimatedBottomInset：换 body 槽位的类型会重建
-      // 整棵 body，常驻播放条的封面就会闪）。
-      // 滚动跟手监听：只包在这一层（不包 Scaffold 之外），因此只收 compact 竖屏
-      // 页面内容的纵向滚动通知。关闭开关时整段树摇剔除，触屏路径零变化。
-      //
-      // body 实例跨帧稳定（`widget.compactBody ?? widget.body`），逐帧新建的只有
-      // NotificationListener / MediaQuery 这两层轻包装，页面子树不重建。
-      body: NotificationListener<ScrollNotification>(
-        onNotification: widget.scrollCollapseEnabled
-            ? _onScrollNotification
-            : null,
-        child: _withAnimatedBottomInset(
-          context,
-          widget.compactBody ?? widget.body,
-          collapse,
-        ),
+    // 毛玻璃形态（底栏 + 顶栏共用开关；`app.dart` 仅在毛玻璃生效且常驻条形态
+    // 下传入 [ResponsiveScaffold.bottomChromeLeading]）：
+    // - 紧凑布局：`extendBody: true`，页面内容延伸到整条底栏之下，滚动内容从
+    //   栏下穿过被模糊；Scaffold 的 `_BodyBuilder` 把合并栏实测高度经
+    //   `MediaQuery.padding.bottom` 传给 body，页面列表底部留白自动避开整条栏；
+    // - 常驻 MiniPlayer（leading）与导航栏放进同一个 `bottomNavigationBar` 的
+    //   Column，由 [BottomChromeFrostBar] 统一画「模糊 + 半透明着色」；
+    // - 底栏背景改透明（`_buildCachedNavBar` 读同一判据），MiniPlayer 经
+    //   [BottomChromeFrostScope] 让出底色；页面顶栏经同一 Scope 走毛玻璃顶栏。
+    //
+    // 外层 [BottomChromeFrostScope] **常驻**（用 active 表达生效与否），且两条
+    // 分支共用同一个 Scaffold 槽位：开关切换时包装类型不变，Scaffold 与页面子树
+    // 原地更新，不会重挂 Navigator / 丢滚动与路由状态。
+    final Widget? frostLeading = widget.bottomChromeLeading;
+    final bool frost = frostLeading != null;
+    final Widget content = widget.compactBody ?? widget.body;
+    // 只在毛玻璃分支构建（非毛玻璃分支自己构建普通槽位，避免同帧重复建
+    // NavigationBar / 丢弃一半实例）。
+    Widget buildFrostNavSlot() => BottomChromeSlot(
+      collapse: collapse,
+      slotHeight: slotHeight,
+      child: BottomChromeSink(
+        slotHeight: slotHeight,
+        progress: PlayerPanelSignal.expansion,
+        child: _tvWrapNavRegion(_buildCachedNavBar(barHeight)),
       ),
-      floatingActionButton: widget.floatingActionButton,
-      bottomNavigationBar: chromeHidden
-          ? null
-          // 底栏必须在**有歌/无歌、任何主题**下都与今天逐像素一致：本分支只把
-          // 原有 NavigationBar 包进"收起槽位 + 面板下沉"两层，内部一行未改。
-          : BottomChromeSlot(
-              collapse: collapse,
-              slotHeight: slotHeight,
-              child: BottomChromeSink(
+    );
+    return BottomChromeFrostScope(
+      active: frost,
+      child: Scaffold(
+        key: _scaffoldKey,
+        appBar: widget.appBar,
+        // 液态玻璃 / 毛玻璃：body 延伸到悬浮底栏下方，底栏的半透明背景才有内容
+        // 可模糊/折射；Scaffold 在 extendBody 时会把底栏槽位高度（含合并的常驻
+        // MiniPlayer）经 MediaQuery.padding.bottom 补给 body，列表自动避开。
+        extendBody: glass || frost,
+        // body 底部安全区补偿：底栏还在槽位里时 Scaffold 会把 body 的底部 padding
+        // **整段移除**（`removeBottomPadding: bottomNavigationBar != null`），于是
+        // 底栏收起过程中 body 底部 inset 一直是 0，直到槽位被移除那一帧才突然补回
+        // 真实值 —— 那又是一处滞后跳变。这里按收起进度把该 inset 线性补回去；
+        // 两端同样保持包装（见 _withAnimatedBottomInset：换 body 槽位的类型会重建
+        // 整棵 body，常驻播放条的封面就会闪）。
+        // 滚动跟手监听：只包在这一层（不包 Scaffold 之外），因此只收 compact 竖屏
+        // 页面内容的纵向滚动通知。关闭开关时整段树摇剔除，触屏路径零变化。
+        //
+        // body 实例跨帧稳定（`widget.compactBody ?? widget.body`），逐帧新建的只有
+        // NotificationListener / MediaQuery 这两层轻包装，页面子树不重建。
+        //
+        // 毛玻璃形态不套 _withAnimatedBottomInset：它会把 Scaffold 经 `_BodyBuilder`
+        // 注入的「合并栏高度 padding」整个覆盖成系统净空阶跃。改用
+        // _withFrostBottomInset 只在栏高为 0 时补齐系统净空缺档。
+        body: NotificationListener<ScrollNotification>(
+          onNotification: widget.scrollCollapseEnabled
+              ? _onScrollNotification
+              : null,
+          child: frost
+              ? _withFrostBottomInset(context, content)
+              : _withAnimatedBottomInset(
+                  context,
+                  content,
+                  _bottomInsetProgress(collapse),
+                ),
+        ),
+        floatingActionButton: widget.floatingActionButton,
+        bottomNavigationBar: frost
+            // 始终保持非空包装（即便 leading 与导航栏都不可见、栏高为 0）：
+            // `bottomNavigationBar` 在 null ↔ 非空之间切换会改变 body 的 padding
+            // 注入方式；系统净空缺档由 _withFrostBottomInset 补齐。
+            ? BottomChromeFrostBar(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    frostLeading,
+                    if (!chromeHidden) buildFrostNavSlot(),
+                  ],
+                ),
+              )
+            : chromeHidden
+            ? null
+            // 液态玻璃：prism 悬浮 Dock（自带左右 21dp 边距与底部安全区）。
+            : glass
+            ? _buildGlassDock(collapse)
+            // 底栏必须在**有歌/无歌、任何主题**下都与今天逐像素一致：本分支只把
+            // 原有 NavigationBar 包进"收起槽位 + 面板下沉"两层，内部一行未改。
+            : BottomChromeSlot(
+                collapse: collapse,
                 slotHeight: slotHeight,
-                progress: PlayerPanelSignal.expansion,
-                // tv: 主导航分区（memoryKey 'tv/main-nav'，边缘 leave）。正常构建
-                // 原样返回 NavigationBar。
-                child: _tvWrapNavRegion(
-                  NavigationBar(
-                    // 仅图标（alwaysHide）时高度减半紧凑显示（44）；
-                    // 显示文字（始终显示/仅当前页）时用 64 紧凑高度，
-                    // 比默认 80 更矮但仍能容纳 icon + label。
-                    height: barHeight,
-                    selectedIndex: widget.selectedIndex,
-                    onDestinationSelected: _handleDestinationSelected,
-                    // 每个 tab 的图标外包自定义胶囊（选中时显示，点击/切换后
-                    // 胶囊水平超出回弹，图标不动）
-                    destinations: [
-                      for (int i = 0; i < widget.destinations.length; i++)
-                        _tvWrapNavItem(
-                          index: i,
-                          child: NavigationDestination(
-                            // 正常构建原样返回 _CapsuleBounce。
-                            icon: _CapsuleBounce(
-                              key: _bounceKeys[i],
-                              selected: widget.selectedIndex == i,
-                              child: widget.destinations[i].icon,
-                            ),
-                            label: widget.destinations[i].label,
-                          ),
-                        ),
-                    ],
-                  ),
+                child: BottomChromeSink(
+                  slotHeight: slotHeight,
+                  progress: PlayerPanelSignal.expansion,
+                  // tv: 主导航分区（memoryKey 'tv/main-nav'，边缘 leave）。正常构建
+                  // 原样返回 NavigationBar。
+                  child: _tvWrapNavRegion(_buildCachedNavBar(barHeight)),
                 ),
               ),
-            ),
+      ),
     );
+  }
+
+  /// 液态玻璃悬浮底栏（prism `NavigationDock`）。
+  ///
+  /// 槽位高度 = [prism.NavigationDock.insetOf]（62 + 文字缩放增量 + 底部边距
+  /// `max(21, 手势条)`）**再加 Dock 自带的 8dp 投影空间**（见 [_kDockShadowRoom]）。
+  /// 底部安全区只由 Dock 按 MediaQuery 补一次：`BottomChromeSlot` 不再叠加
+  /// SafeArea，外层也不包，避免重复扣净空。
+  ///
+  /// TV 已被 [kLiquidGlassSupported] 排除，故这里不接 TV 焦点包装。
+  Widget _buildGlassDock(double collapse) {
+    // 宿主 SecondaryMiniPlayerHost 为了给悬浮胶囊预留内容空间，会在整棵子树
+    // （含本 Scaffold）注入 `padding.bottom + 76`（见 _buildHost 的 Positioned.fill
+    // 与 _kReservedBottom）。prism.NavigationDock.insetOf / heightOf 读到的正是
+    // 这个被撑大的 padding.bottom，于是槽位高被算成 62 + max(21,76) + 8 ≈ 146dp，
+    // 而真正该对齐的 Dock 可见条顶只有 62 + 21 + 8 ≈ 91dp——多出的 55dp 把胶囊
+    // 顶到屏幕中下部，下方露出大块空白（Windows / Android pad 尤甚，手机系统
+    // padding 本就小、不叠加预留时表现正常）。
+    // 因此这里统一用「未叠加宿主预留」的系统底部 inset 计算 Dock 槽位：
+    // 只读 viewPadding.bottom（[glassSystemBottomInset]），剥掉宿主注入的 76dp
+    // 预留。它与旧写法 `padding > viewPadding ? viewPadding : padding` 在
+    // 「padding 被预留撑大」的常规路径逐值相同（本壳层位于宿主预留之下，
+    // padding = viewPadding + 76，旧写法同样取 viewPadding）；差别只在
+    // padding 被 Scaffold 移除的转场帧，那里 viewPadding 才是稳定的系统净空。
+    // 手机路径结果不变；Windows（viewPadding≈0）回落到 21dp，胶囊贴回 Dock 顶。
+    final mq = MediaQuery.of(context);
+    final double rawBottom = glassSystemBottomInset(mq);
+    final double barHeight = prism.NavigationDock.heightOf(context);
+    final double bottomMargin = rawBottom > 21.0 ? rawBottom : 21.0;
+    final double slotHeight = barHeight + bottomMargin + _kDockShadowRoom;
+    // 供悬浮播放器把胶囊抬到 Dock 之上（见 glassDockSlotHeight 说明）。
+    glassDockSlotHeight = slotHeight;
+    final List<String> tabIds = _dockTabIds();
+    // Dock 本体要读到同一份「剥掉宿主预留」的 padding：它自己的 _bottomMarginOf
+    // 也读 mediaQuery.padding.bottom，不覆盖的话实际盒高仍是 62+76，会被槽位
+    // 的 Clip.hardEdge 裁掉一大截。这里只给 Dock 局部覆盖 padding.bottom，
+    // 不触碰 viewPadding（保留系统手势条真实净空，键盘 / 旋转仍正确）。
+    final MediaQueryData dockData = mq.copyWith(
+      padding: mq.padding.copyWith(bottom: rawBottom),
+    );
+    // —— 宽屏同排：Dock 让出左侧一段给悬浮胶囊（见 glass_wide_row.dart）——
+    // 几何与胶囊真身、形态交棒端点共用同一份解算，三方必须逐值对齐：
+    // 胶囊左缘 = clusterLeft、Dock 药丸左缘 = clusterLeft + capsuleWidth + gap。
+    // prism 的 `NavigationDock` 根盒恒为全宽、内部先加左右各 21dp 死白再居中放
+    // 药丸，故这里把根盒收成「药丸宽 + 左右各 21dp」并整体右移，药丸即精确落在
+    // 目标位置（缩窄后内部 `Flexible` 的可用宽正好等于药丸宽）。
+    // 非同排（竖屏 / 无胶囊）时 `row.active` 为 false，传 null 走原路径零变化。
+    final GlassWideRowGeometry row = resolveGlassWideRowGeometry(
+      screen: mq.size,
+      // 项数取**本壳层真正渲染的** destinations：这才是 Dock 自身的宽度来源。
+      // 其余两端不自己数，一律读下面发布的 [glassDockRowSlot]（见该变量的说明），
+      // 所以这里不必也不该去问 Provider —— 单测里 Shell 的 destinations 与
+      // Provider 的可见 tab 数并不总是相等，问错一方就会让 Dock 与实际几何错位。
+      dockCount: widget.destinations.length,
+      safeBottom: rawBottom,
+      // 胶囊宽度上限必须与胶囊真身 / 交棒端点同一个表达式，否则三端各按各的
+      // 上限算宽度，中间会裂出一条缝。
+      maxCapsuleWidth: glassRowCapsuleWidthLimit(
+        padLayout: isPadLayout(context),
+      ),
+      capsulePresent: widget.glassWideRowCapsulePresent,
+    );
+    // 把这一份几何发布给另外两个消费端（胶囊真身 / 形态交棒浮层）：
+    // 三端读同一份，位置才不会差出一条缝（见 glassDockRowSlot 的说明）。
+    glassDockRowSlot = row;
+    // 自定义档拖动参数时只让 Dock 局部重建，玻璃样式即时跟随；几何发布
+    // （glassDockRowSlot / glassDockSlotHeight）在 builder 之外，不受影响。
+    final Widget dock = ValueListenableBuilder<GlassStyleOverrides>(
+      valueListenable: kGlassStyleOverrides,
+      builder: (context, _, _) => prismThemed(
+        context,
+        prism.NavigationDock(
+          destinations: [
+            for (int i = 0; i < widget.destinations.length; i++)
+              prism.NavigationDockDestination(
+                // 拿不到 tab id 时（单测直接 pump 本组件）回落兜底图标。
+                glyph: glassGlyphForTab(
+                  i < tabIds.length ? tabIds[i] : 'default',
+                ),
+                label: widget.destinations[i].label,
+              ),
+          ],
+          selectedIndex: widget.selectedIndex,
+          onSelected: _handleDestinationSelected,
+          style: glassPillStyleOf(context),
+        ),
+      ),
+    );
+    final Widget positionedDock = row.active
+        ? Padding(
+            // 只给**右缘**一个紧约束：`dockBoxLeft` 可能因极窄屏略为负（留白已
+            // 被侧内缩兜住），用 clamp 防止负 padding 断言。
+            padding: EdgeInsets.only(
+              left: row.dockBoxLeft.clamp(0.0, mq.size.width),
+              right: (mq.size.width - row.dockBoxLeft - row.dockBoxWidth).clamp(
+                0.0,
+                mq.size.width,
+              ),
+            ),
+            child: dock,
+          )
+        : dock;
+    return BottomChromeSlot(
+      collapse: collapse,
+      slotHeight: slotHeight,
+      child: BottomChromeSink(
+        slotHeight: slotHeight,
+        // **同排形态下 Dock 不参与面板下沉**：胶囊与 Dock 并排一行时，拖动胶囊
+        // 展开播放页把 Dock 一起往下推，读起来是「右边那块先跳下去一段、再跟着
+        // 手指滑」——右侧并不是被拖动的对象，不该有任何位移
+        // （用户实测反馈 2026-11-27）。故同排时传 null（= 不接下沉），堆叠形态
+        // 仍由 `PlayerPanelSignal.expansion` 驱动，逐帧行为不变。
+        progress: row.active ? null : PlayerPanelSignal.expansion,
+        // 只给 Dock 局部套 prism 主题：包住整页会改掉全站 Material 图标颜色。
+        // 内层 MediaQuery 把 padding.bottom 剥回系统真实值，Dock 与槽位同口径。
+        child: MediaQuery(data: dockData, child: positionedDock),
+      ),
+    );
+  }
+
+  /// 上划下沉终态补位的两颗圆钮（左 = 当前页，右 = 「我的」）。
+  ///
+  /// 只在「液态玻璃 + 滚动进度 > 0」时出现；**只由滚动那一位驱动**，进二级页的
+  /// 路由转场不会让它们冒出来（见 `glass_sink_row.dart` 的硬约束 1）。
+  ///
+  /// **左钮 = 还原导航栏**：点击把滚动收起进度平滑送回 0（见
+  /// [_handleSinkButtonTap]），效果与上划那一下的倒放等价；右钮只切到「我的」。
+  ///
+  /// 几何与胶囊宿主读同一个表达式：胶囊可见本体底边 = `max(Dock 抬升, 系统净空)`
+  /// + 卡片自带的 12dp 底内边距，圆钮在其上垂直居中；左右外缘取
+  /// [BottomChromeDimens.capsuleSideInset]，胶囊则按
+  /// [resolveGlassSinkCapsuleInset] 内收到两钮之间。
+  ///
+  /// 返回 null = 本帧不渲染（不玻璃 / 开关关 / 还没滚 / 透明度仍为 0）。
+  List<Widget>? _buildGlassSinkButtons() {
+    if (!(kLiquidGlassSupported && kLiquidGlassEnabled.value)) return null;
+    // **不看 [kMiniPlayerScrollSinkEnabled]**：滚动收起一旦真的发生（无论由本开关
+    // 还是旧的「滚动时收起导航栏」触发），Dock 就沉走了，两端必须补位 —— 否则
+    // 屏幕底部只剩一条没有导航入口的胶囊。开关只决定「玻璃下是否启用滚动收起」。
+    final double opacity = resolveGlassSinkButtonOpacity(_scrollCollapse.value);
+    if (opacity <= 0.0) return null;
+    final MediaQueryData mq = MediaQuery.of(context);
+    final double raise = resolveGlassDockRaise(
+      glassShell: true,
+      chromeCollapse: _collapse.value,
+      dockSlotHeight: glassDockSlotHeight,
+    );
+    final double safeBottom = glassSystemBottomInset(mq);
+    final double bottom = resolveGlassSinkButtonBottom(
+      capsuleBottom:
+          (raise > safeBottom ? raise : safeBottom) + kGlassCapsuleRestGap,
+    );
+    final List<String> tabIds = _dockTabIds();
+    final int selected = widget.selectedIndex;
+    final ColorScheme cs = Theme.of(context).colorScheme;
+
+    Widget button({
+      required String tabId,
+      required String tooltip,
+      required bool isCurrent,
+      required int index,
+      required bool alignLeft,
+    }) {
+      final Widget fab = GlassFab(
+        tooltip: tooltip,
+        onPressed: () => _handleSinkButtonTap(index, restoreChrome: alignLeft),
+        icon: GlyphIcon(
+          glassGlyphForTab(tabId),
+          size: 24,
+          // 当前页用选中态（加粗 + 主色），与 Dock 里被选中的那一项同一读法；
+          // 「我的」恒为未选中的描边态。
+          fill: isCurrent ? 1.0 : 0.0,
+          color: isCurrent ? cs.primary : cs.onSurfaceVariant,
+        ),
+      );
+      return Positioned(
+        left: alignLeft ? BottomChromeDimens.capsuleSideInset : null,
+        right: alignLeft ? null : BottomChromeDimens.capsuleSideInset,
+        bottom: bottom,
+        child: IgnorePointer(
+          // 透明度没过半时不让它抢点击（此时 Dock 还在场）。
+          ignoring: opacity < 0.5,
+          child: prism.LiquidGlassFade(
+            // 玻璃面板必须走 prism 自己的淡出层：普通 Opacity 会把它判为离屏、
+            // 采不到正确背景（见 secondary_mini_player.dart 的同类说明）。
+            opacity: AlwaysStoppedAnimation<double>(opacity),
+            child: fab,
+          ),
+        ),
+      );
+    }
+
+    return <Widget>[
+      button(
+        tabId: selected >= 0 && selected < tabIds.length
+            ? tabIds[selected]
+            : 'default',
+        // 左钮的动作已不是「切到当前页」（本来就停在当前页），而是把导航栏还原，
+        // 语义标签按动作给（图标仍表明它是当前页）。
+        tooltip: '还原导航栏',
+        isCurrent: true,
+        index: selected,
+        alignLeft: true,
+      ),
+      // 「我的」tab 恒不可移除（见 TabConfigProvider），取不到只可能发生在
+      // 单测裸挂 Scaffold（没有 Provider）的场景，此时宁可不画。
+      if (tabIds.contains('user'))
+        button(
+          tabId: 'user',
+          tooltip: '我的',
+          isCurrent: false,
+          index: tabIds.indexOf('user'),
+          alignLeft: false,
+        ),
+    ];
+  }
+
+  /// 下沉行圆钮的点击入口：转发选择；左钮额外把导航栏**还原**。
+  ///
+  /// [restoreChrome] 为真（左 = 当前页）时，先把滚动收起进度平滑送回 0
+  /// （[_settleScrollCollapse] 的 `forceTarget: 0`）：Dock 回场、胶囊上抬回
+  /// Dock 上方、左右内收放开、圆钮淡出，走的是与上划**同一条逐帧通道**的倒放，
+  /// 所以「点一下左钮」读起来就是「把上划那一下倒回去」。
+  ///
+  /// 不走 [_handleDestinationSelected] —— 那条路要触发 Material 底栏的
+  /// `_CapsuleBounce`（玻璃态下没有那条底栏，key 池按 railDestinations 建，
+  /// 长度对不上会越界）。
+  void _handleSinkButtonTap(int index, {required bool restoreChrome}) {
+    if (index < 0 || index >= widget.destinations.length) return;
+    AppHaptics.tick(HapticCategory.navigation);
+    if (restoreChrome) _settleScrollCollapse(forceTarget: 0.0);
+    widget.onDestinationSelected(index);
+  }
+
+  /// 当前可见 tab 的 id 列表（与 `widget.destinations` 同序）。
+  ///
+  /// 壳层只收到 `NavigationDestination`（只有 icon/label），tab id 从
+  /// [TabConfigProvider] 取：`app.dart` 的两份列表同源于同一份 `visibleTabs`，
+  /// 顺序与长度天然一致。取不到 Provider（单测直接 pump 本组件）或长度对不上
+  /// 时返回空表，调用方回落兜底图标。
+  List<String> _dockTabIds() {
+    // listen: false：tab 配置变化由上层 `_MainLayout` 重建整壳传下来，
+    // 这里只做一次性读数，不需要额外建立依赖。
+    final TabConfigProvider? config =
+        Provider.of<TabConfigProvider?>(context, listen: false);
+    final List<TabItem>? tabs = config?.visibleTabs;
+    if (tabs == null || tabs.length != widget.destinations.length) {
+      return const <String>[];
+    }
+    return [for (final TabItem tab in tabs) tab.id];
+  }
+
+  /// 取（必要时新建）底栏实例 —— 见 [_cachedNavBar] 的说明。
+  ///
+  /// 缓存命中条件必须覆盖 `NavigationBar` 真正读取的每一项输入，否则会留下
+  /// 「切了 tab 但底栏没变」这类陈旧 UI。逐项：
+  /// - [selectedIndex]：选中态 / 指示器位置；
+  /// - [barHeight]：标签档位（alwaysHide=44 / 其余=64）决定的高度；
+  /// - [widget.destinations]：用户重排 / 显隐 tab 会换掉整张列表；
+  /// - 每个 _CapsuleBounce 的 [GlobalKey] 与 `selected` 都在上面的列表里，
+  ///   随 destinations 和 selectedIndex 一起被覆盖。
+  ///
+  /// TV 构建不缓存：导航项每帧都要向 [TvNavFocusBridge] 重新登记焦点节点
+  /// （见 [_tvWrapNavItem]），跳过登记会让方向键移交失效。
+  Widget _buildCachedNavBar(double barHeight) {
+    // 毛玻璃形态由 bottomChromeLeading 非空表达（与 _buildCompactLayout 同一判据）。
+    final bool frost = widget.bottomChromeLeading != null;
+    final bool cacheable = !kTvBuild && widget.scrollCollapseEnabled;
+    if (cacheable &&
+        _cachedNavBar != null &&
+        _cachedNavSelectedIndex == widget.selectedIndex &&
+        _cachedNavBarHeight == barHeight &&
+        _cachedNavFrost == frost &&
+        identical(_cachedNavDestinations, widget.destinations)) {
+      return _cachedNavBar!;
+    }
+    final Widget built = NavigationBar(
+      // 仅图标（alwaysHide）时高度减半紧凑显示（44）；
+      // 显示文字（始终显示/仅当前页）时用 64 紧凑高度，
+      // 比默认 80 更矮但仍能容纳 icon + label。
+      height: barHeight,
+      selectedIndex: widget.selectedIndex,
+      onDestinationSelected: _handleDestinationSelected,
+      // 毛玻璃底栏：导航栏自身底色改透明、去掉 elevation/surfaceTint，把背景交给
+      // BottomChromeFrostBar 的「模糊 + 半透明着色」统一绘制；非毛玻璃传 null，
+      // 取值路径与改造前逐值一致。
+      backgroundColor: frost ? Colors.transparent : null,
+      elevation: frost ? 0 : null,
+      surfaceTintColor: frost ? Colors.transparent : null,
+      // 每个 tab 的图标外包自定义胶囊（选中时弹簧展开显示，点击/切换后
+      // 胶囊回弹、图标轻弹）
+      destinations: [
+        for (int i = 0; i < widget.destinations.length; i++)
+          _tvWrapNavItem(
+            index: i,
+            child: NavigationDestination(
+              // 正常构建原样返回 _CapsuleBounce。
+              icon: _CapsuleBounce(
+                key: _bounceKeys[i],
+                selected: widget.selectedIndex == i,
+                child: widget.destinations[i].icon,
+              ),
+              label: widget.destinations[i].label,
+            ),
+          ),
+      ],
+    );
+    if (cacheable) {
+      _cachedNavBar = built;
+      _cachedNavSelectedIndex = widget.selectedIndex;
+      _cachedNavBarHeight = barHeight;
+      _cachedNavFrost = frost;
+      _cachedNavDestinations = widget.destinations;
+    }
+    return built;
   }
 
   /// 把 body 的底部安全区 inset 按底栏收起进度补回去（见调用点说明）。
@@ -1136,19 +1725,80 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
   Widget _withAnimatedBottomInset(
     BuildContext context,
     Widget body,
-    double collapse,
+    double progress,
   ) {
     final mq = MediaQuery.of(context);
     final double inset = mq.padding.bottom;
     // 无手势条净空时没有可补的量；这一判据不随转场变化，所以不会造成两端换型。
     if (!inset.isFinite || inset <= 0) return body;
-    final double t = collapse.isFinite ? collapse.clamp(0.0, 1.0) : 0.0;
+    final double t = progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
     return MediaQuery(
       data: mq.copyWith(
         padding: mq.padding.copyWith(bottom: inset * t),
       ),
       child: body,
     );
+  }
+
+  /// 毛玻璃底栏模式下的 body 底部安全区兜底（见 `_buildCompactLayout` 毛玻璃分支）。
+  ///
+  /// 毛玻璃底栏把导航栏与常驻 MiniPlayer 合进 `bottomNavigationBar`，`extendBody`
+  /// 时 Scaffold 的 `_BodyBuilder` 会把合并栏的实测高度写进 body 的
+  /// `MediaQuery.padding.bottom` —— 页面列表据此避开整条栏，无需额外处理。唯一
+  /// 缺口：栏高恰为 0 时（无歌 + 二级页收起导航栏 / 常驻条被隐藏）Scaffold 给的
+  /// `padding.bottom` 是 0，而普通布局此时会把系统手势区净空补回（见
+  /// [_withAnimatedBottomInset] 的阶跃）。这里按「栏高与系统净空取大」兜底，键盘
+  /// 弹出时让位。
+  ///
+  /// **恒保持 `Builder > MediaQuery > body` 包装**（即使数值无需修正）：两端换型
+  /// 会卸载重建整棵 body（封面闪烁，见 [_withAnimatedBottomInset] 的同一说明）。
+  Widget _withFrostBottomInset(BuildContext context, Widget body) {
+    final double systemInset = MediaQuery.of(context).padding.bottom;
+    // 无手势条净空时没有可补的量；该判据不随转场变化，不会造成两端换型。
+    if (!systemInset.isFinite || systemInset <= 0) return body;
+    return Builder(
+      builder: (BuildContext bodyContext) {
+        // 此处的 MediaQuery 是 Scaffold `_BodyBuilder` 注入的那份（padding.bottom
+        // = 合并栏高度或 0），viewPadding 仍是系统净空。
+        final MediaQueryData mq = MediaQuery.of(bodyContext);
+        final double bottom =
+            (mq.viewInsets.bottom > 0 || mq.padding.bottom >= systemInset)
+            ? mq.padding.bottom
+            : systemInset;
+        return MediaQuery(
+          data: mq.copyWith(
+            padding: mq.padding.copyWith(bottom: bottom),
+          ),
+          child: body,
+        );
+      },
+    );
+  }
+
+  /// 底部安全区补偿该走的进度 —— **不是**底栏收起进度本身。
+  ///
+  /// 为什么要单独一个量（性能，实测量级很大）：
+  /// [MediaQuery] 是 `InheritedModel`，注入的 `padding.bottom` 每帧变一次，
+  /// 所有在 build 里读 `MediaQuery.paddingOf` 的页面就会被通知重建一次。真实
+  /// 页面几乎都这么写（发现页 / 音乐库 / 我的 / 榜单…共 22 处），于是一次滚动
+  /// 手势的每一帧都在重建整页 —— 实测 20 帧滚动：开启 17.88ms/帧、关闭
+  /// 4.32ms/帧，**增量 13.56ms/帧**，几乎占满 60fps 的 16.7ms 预算。这正是
+  /// 「跟手时不跟手」的来源。
+  ///
+  /// 而这个补偿本质上是个**阶跃**：底栏在槽位里时 Scaffold 已把 body 的
+  /// `padding.bottom` 整段移除（应为 0），槽位移除后应由 Scaffold 自己补回
+  /// 真实值。260ms 的渐变只是为了不让这个阶跃被看见。所以：
+  ///
+  /// - **路由转场**（进出二级页）：沿用 [_chromeHideCurve] 逐帧渐变 —— 一次性、
+  ///   260ms，且此刻页面本就随路由转场在动，重建不可避免；
+  /// - **滚动跟手**：只在「彻底收起」那一刻阶跃到 1，过程中恒 0。因为列表的
+  ///   底部 padding 只影响**滚动余量**，不影响当前视口内任何内容的位置 ——
+  ///   用户正在滚动时那一格跳变在视觉上不可见，却能省下每帧整页重建。
+  double _bottomInsetProgress(double collapse) {
+    // 滚动侧已彻底收起：等价于槽位被移除，安全区必须交回 body。
+    if (_scrollCollapse.value >= 1.0) return 1.0;
+    // 其余情况只认路由转场那一位（滚动跟手期间恒 0，不逐帧改 MediaQuery）。
+    return _chromeHideCurve.value;
   }
 
   Widget _buildRailLayout(ScreenType screenType) {
@@ -1176,18 +1826,71 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
         NavigationRailLabelType.selected,
       NavigationDestinationLabelBehavior.alwaysHide => NavigationRailLabelType.none,
     };
-    return Scaffold(
-      key: _scaffoldKey,
-      appBar: widget.appBar,
-      // 横屏左右安全区：侧栏与内容避开异形屏/圆角屏的左右 cutout（刘海横置）。
-      // 只保护左右，上下留给页面自身的 AppBar / body 处理。
-      body: SafeArea(
-        top: false,
-        bottom: widget.reserveBottomInRail,
-        child: Padding(
-          padding: EdgeInsets.only(bottom: bottomExtra),
-          child: Row(
-          children: [
+    final narrowPhoneRail =
+        widget.compactPhoneRail &&
+        labelType == NavigationRailLabelType.none;
+    final adjustment = ThemeProvider.normalizeRailWidthAdjustment(
+      widget.railWidthAdjustment,
+      isAndroid: widget.railWidthAdjustmentIsAndroid ?? isAndroidPlatform,
+    );
+    final baseChanged =
+        _railLabelType != labelType || _railNarrowPhone != narrowPhoneRail;
+    if (baseChanged) {
+      _railLabelType = labelType;
+      _railNarrowPhone = narrowPhoneRail;
+      _railBaseWidth = null;
+    }
+    if (baseChanged || _railWidthAdjustment != adjustment) {
+      // 以 +0 时实测到的平台默认宽为基准；首帧尚未测量时先用常量占位。
+      final base = _railBaseWidth ??
+          (narrowPhoneRail
+              ? kNavigationRailIconOnlyWidth
+              : kNavigationRailDefaultWidth);
+      final minUsableWidth = labelType == NavigationRailLabelType.none
+          ? kNavigationRailIndicatorWidth
+          : kNavigationRailLabeledWidth;
+      _railWidth = (base + adjustment).clamp(minUsableWidth, 400.0);
+    }
+    _railWidthAdjustment = adjustment;
+    // 手机窄栏或用户调整宽度时显式约束；+0 的其他平台仍传 null，沿用原主题。
+    final widthAdjusted = adjustment != 0;
+    final double? railMinWidth = narrowPhoneRail || widthAdjusted
+        ? _railWidth
+        : null;
+    navigationRailReservedWidth = _railWidth + kNavigationRailDividerWidth;
+    final railIndicatorWidth = narrowPhoneRail
+        ? kNavigationRailIndicatorWidth
+        : BottomChromeDimens.navCapsuleWidth;
+    final railTheme = NavigationRailTheme.of(context);
+    final railBackgroundColor =
+        railTheme.backgroundColor ??
+        Theme.of(context).navigationRailTheme.backgroundColor ??
+        Theme.of(context).colorScheme.surface;
+    final leftCutoutInset = mq.padding.left;
+    // 横屏左右安全区：侧栏与内容避开异形屏/圆角屏的左右 cutout（刘海横置）。
+    // 只保护左右，上下留给页面自身的 AppBar / body 处理。
+    final Widget railStage = Stack(
+        fit: StackFit.expand,
+        children: [
+          // 左侧挖孔安全区原本直接露出壁纸；自定义背景下，半透明 rail 与这条
+          // 未覆盖区域会形成明显色差。只在 SafeArea 下方补同色背景，不改避让
+          // 宽度，也不参与 rail 滑出/播放器端点的几何计算。
+          if (leftCutoutInset > 0)
+            Positioned(
+              key: const ValueKey('rail_cutout_background'),
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: leftCutoutInset,
+              child: ColoredBox(color: railBackgroundColor),
+            ),
+          SafeArea(
+            top: false,
+            bottom: widget.reserveBottomInRail,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: bottomExtra),
+              child: Row(
+                children: [
             // 横屏侧栏滑出：原来是 Visibility(maintainState) 硬切（Offstage 瞬间
             // 消失/出现，morph 转场时非常突兀）。现改为与竖屏底栏同一套逐帧动画
             // 语言——槽位宽度按收起进度收缩（SizedBox），rail 本体保持固有宽、
@@ -1239,6 +1942,9 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
                           child: _MeasureWidth(
                             onWidth: (w) {
                               if (w.isFinite && w > 0) {
+                                if (_railWidthAdjustment == 0) {
+                                  _railBaseWidth = w;
+                                }
                                 _railWidth = w;
                                 // 同步布局外消费方（形变浮层的胶囊端点解析）：
                                 // rail 实际占用 = 槽位 + 分隔线。
@@ -1251,11 +1957,12 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
                             // 同屏双 Region）。正常构建原样返回 NavigationRail。
                             child: _tvWrapNavRegion(
                               NavigationRail(
+                                minWidth: railMinWidth,
                                 selectedIndex: widget.selectedIndex,
                                 onDestinationSelected: _handleDestinationSelected,
                                 // 每个 tab 的图标外包自定义胶囊（icon 与 selectedIcon
                                 // 各占一个 key 槽位，同一时刻只有其一在树中；选中时
-                                // 显示胶囊，点击/切换后胶囊水平超出回弹，图标不动）
+                                // 弹簧展开显示胶囊，点击/切换后胶囊回弹、图标轻弹）
                                 destinations: [
                                   for (int i = 0; i < widget.railDestinations.length; i++)
                                     NavigationRailDestination(
@@ -1268,6 +1975,7 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
                                         _CapsuleBounce(
                                           key: _bounceKeys[i],
                                           selected: widget.selectedIndex == i,
+                                          indicatorWidth: railIndicatorWidth,
                                           child: widget.railDestinations[i].icon,
                                         ),
                                       ),
@@ -1276,6 +1984,7 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
                                         _CapsuleBounce(
                                           key: _selectedBounceKeys[i],
                                           selected: widget.selectedIndex == i,
+                                          indicatorWidth: railIndicatorWidth,
                                           child: widget.railDestinations[i].selectedIcon,
                                         ),
                                       ),
@@ -1335,10 +2044,27 @@ class _ResponsiveScaffoldState extends State<ResponsiveScaffold>
             Expanded(child: screenType == ScreenType.expanded
                 ? widget.expandedBody ?? widget.mediumBody ?? widget.body
                 : widget.mediumBody ?? widget.body),
-          ],
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+        ],
+    );
+    // 毛玻璃开关打开但当前宽度命中 rail（横屏 / 宽窗，没有底部导航栏）：
+    // `app.dart` 传进来的 body 只剩页面本体，常驻条回落为「页面 + 常驻条」上下
+    // 排列（与未开启毛玻璃时的 `_buildBody` Column 同构）；不启用模糊。
+    final Widget? frostLeading = widget.bottomChromeLeading;
+    return Scaffold(
+      key: _scaffoldKey,
+      appBar: widget.appBar,
+      body: frostLeading == null
+          ? railStage
+          : Column(
+              children: <Widget>[
+                Expanded(child: railStage),
+                frostLeading,
+              ],
+            ),
     );
   }
 }
@@ -1378,119 +2104,225 @@ class _RenderMeasureWidth extends RenderProxyBox {
   }
 }
 
-/// 选中指示器胶囊（外观与 M3 原生胶囊一致：secondaryContainer 实心
-/// StadiumBorder）+ 点击/切换后胶囊自驱动的水平方向超出回弹。
+/// 选中指示器（外观与 M3 原生胶囊一致：secondaryContainer 实心 StadiumBorder）
+/// + M3E 风格的弹簧动效（参考 Mornye 的 `M3ESelectionIndicator` /
+/// `M3ENavIconScale`，参数取 m3e_core 官方预设，不手调）。
 ///
-/// - 选中且未启用背景图时显示胶囊（背景图模式下隐藏，与原生覆写一致）；
-/// - 胶囊回弹动画仅作用于胶囊本身（Transform.scaleX 包裹胶囊背景），
-///   图标保持不动；
-/// - 动画由 **m3e_core 官方预设弹簧**（[M3EMotion.standardPopup]：stiffness 1000 /
-///   damping 0.6，见下方 `_bounceMotion`，非手调参数）驱动：
-///   快速拉伸超出（1 → 1.2，过冲）后弹回
-///   （1.2 → 1，过冲振荡收敛），自驱动播完；
+/// - 未选中且动画收敛后隐藏胶囊（背景图模式下同样隐藏，与原生覆写一致）；
+/// - 切换到选中：胶囊当帧即不透明，宽度从 0.4 弹簧展开到 1.0
+///   （[M3EMotion.expressiveSpatialDefault]：stiffness 380 / damping 0.8，
+///   轻微过冲），图标同时从 0.9 轻弹回 1.0（[M3EMotion.expressiveSpatialFast]）；
+/// - 取消选中：胶囊宽度收窄回 0.4，并按 [M3EMotion.expressiveEffectsFast]
+///   （stiffness 3800 / damping 1）快速淡出；
+/// - 再次点击已选中项（[playBounce]）：胶囊从 0.62 弹回 1.0
+///   （[M3ExpressiveMotion.kFeedbackSpring] 反馈弹簧，过冲 ~9.5%，「已按下」
+///   的即时确认），图标同步轻弹；
 /// - 不包任何手势/监听，避免与 NavigationBar / NavigationRail 自身的点击
 ///   竞争；动画由父级（_handleDestinationSelected 点击）或本组件
-///   didUpdateWidget（selected false→true 切换）触发。
+///   didUpdateWidget（selected false→true 切换）/ 选中态挂载（横屏 rail 的
+///   selectedIcon 每次选中都会重挂载）触发；
+/// - 系统「移除动画」时跳过全部动画，直接落终态。
 class _CapsuleBounce extends StatefulWidget {
   const _CapsuleBounce({
     super.key,
     required this.selected,
     required this.child,
+    this.indicatorWidth = BottomChromeDimens.navCapsuleWidth,
   });
 
   final bool selected;
   final Widget child;
+
+  /// 底部导航栏为 64dp；窄横屏 rail 由调用方传 40dp。
+  final double indicatorWidth;
 
   @override
   State<_CapsuleBounce> createState() => _CapsuleBounceState();
 }
 
 class _CapsuleBounceState extends State<_CapsuleBounce>
-    with SingleTickerProviderStateMixin {
-  /// 回弹段 spring：**m3e_core 官方 MD3E 预设**（收口到
-  /// [M3ExpressiveMotion.kFeedbackSpring] = `M3EMotion.standardPopup`：
-  /// stiffness 1000 / damping 0.6，专为弹出类小部件设计的 bouncy 回弹），
-  /// 过冲 ~9.5%，收敛干净，无需手调参数。
-  static final _bounceMotion = M3ExpressiveMotion.kFeedbackSpring.toMotion();
+    with TickerProviderStateMixin {
+  /// 选中展开 / 离场收窄共用的空间弹簧：m3e_core 官方 MD3E 预设
+  /// [M3EMotion.expressiveSpatialDefault]（stiffness 380 / damping 0.8，
+  /// 过冲 ~1.5%），与 Mornye `M3ESelectionIndicator` 默认 scaleSpring 同源。
+  static final _scaleMotion = M3EMotion.expressiveSpatialDefault.toMotion();
 
-  /// 拉伸段固定时长（spring 无固定时长，拉伸用短 animateTo 保证节奏可控）。
-  static const Duration _stretchDuration = Duration(milliseconds: 80);
+  /// 离场淡出弹簧：[M3EMotion.expressiveEffectsFast]（stiffness 3800 / damping 1）。
+  static final _fadeMotion = M3EMotion.expressiveEffectsFast.toMotion();
 
-  /// 动画控制器 value 直接表示胶囊水平缩放（1.0 静止）。
-  /// 值域覆盖 spring 的运动范围（拉伸过冲到 ~1.25、回弹过冲到 ~0.95）；
+  /// 选中图标轻弹：[M3EMotion.expressiveSpatialFast]（stiffness 800 / damping 0.6）。
+  static final _iconPopMotion = M3EMotion.expressiveSpatialFast.toMotion();
+
+  /// 重按脉冲：m3e_core 官方预设 [M3ExpressiveMotion.kFeedbackSpring]
+  /// （standardPopup：stiffness 1000 / damping 0.6，过冲 ~9.5%，「反馈=轻弹确认」）。
+  static final _pressMotion = M3ExpressiveMotion.kFeedbackSpring.toMotion();
+
+  /// 胶囊未选中时的静止宽度比例（同 Mornye `_restScale`）。
+  static const double _restScale = 0.4;
+
+  /// 重按脉冲起点：0.62 → 1.0（峰值过冲到 ~1.036，可观测到横向拉伸）。
+  static const double _pressFrom = 0.62;
+
+  /// 选中图标轻弹起点：0.9 → 1.0。
+  static const double _iconPopFrom = 0.9;
+
+  /// 胶囊宽度比例（scaleX，1.0 静止）。值域覆盖弹簧过冲（峰值 ~1.036）；
   /// 注意 AnimationController 默认值域 [0,1] 会把超出值 clamp 掉，必须显式放宽。
-  late final AnimationController _controller;
+  late final AnimationController _scale;
+
+  /// 胶囊不透明度：选中当帧即 1（不等淡入），离场按 effects 弹簧淡出到 0。
+  late final AnimationController _fade;
+
+  /// 图标等比缩放：选中 / 重按时 0.9 → 1.0 轻弹。
+  late final AnimationController _iconScale;
+
+  /// 胶囊层合并监听（宽度 + 不透明度同帧驱动）。
+  late final Listenable _indicator =
+      Listenable.merge(<Listenable>[_scale, _fade]);
 
   /// 系统「移除动画」：在 `didChangeDependencies` 缓存（该值经 dependencies 传播），
   /// 驱动动画前判一次，不在每帧读 MediaQuery。与父级 [ResponsiveScaffold] 的
   /// `_reduceMotion` 同一口径。
   bool _reduceMotion = false;
 
-  /// playBounce 竞态守卫（自增序号）：见 [playBounce]。归属 State 实例，
-  /// int 字段无需 dispose 释放。
-  int _playGeneration = 0;
+  /// 首帧依赖就绪后只初始化一次（选中态挂载的入场弹簧安排在帧后，保证首帧
+  /// 即按初始值绘制，不闪一帧满尺寸）。
+  bool _mountedOnce = false;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    _scale = AnimationController(
+      vsync: this,
+      lowerBound: 0.0,
+      upperBound: 1.2,
+    );
+    _fade = AnimationController(vsync: this);
+    _iconScale = AnimationController(
       vsync: this,
       lowerBound: 0.8,
-      upperBound: 1.4,
+      upperBound: 1.2,
     );
-    _controller.value = 1.0;
+    _scale.value = widget.selected ? 1.0 : 0.0;
+    _fade.value = widget.selected ? 1.0 : 0.0;
+    _iconScale.value = 1.0;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (_mountedOnce) return;
+    _mountedOnce = true;
+    if (!widget.selected || _reduceMotion) return;
+    // 选中态挂载（横屏 rail 的 selectedIcon 每次选中都会重挂载；竖屏
+    // NavigationBar 仅冷启动首帧）：首帧从静止比例开始，帧后弹簧展开。
+    _scale.value = _restScale;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.selected) _playSelectIn();
+    });
   }
 
   @override
   void didUpdateWidget(covariant _CapsuleBounce oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 从未选中 → 选中（tab 切换）：胶囊出现时自动播放一次回弹
-    if (!oldWidget.selected && widget.selected) {
-      playBounce();
+    if (oldWidget.selected == widget.selected) return;
+    if (widget.selected) {
+      _playSelectIn();
+    } else {
+      _playSelectOut();
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _scale.dispose();
+    _fade.dispose();
+    _iconScale.dispose();
     super.dispose();
   }
 
-  /// 播放一次完整脉冲：固定短时长快速拉伸超出（1→1.2，80ms），
-  /// 完成后 spring 回弹（1.2→1.0，m3e_core 官方预设过冲收敛）。
-  void playBounce() {
-    // 每次 play 递增序号，链尾回调只认最新一次（见下方竞态说明）。
-    final int generation = ++_playGeneration;
-    _controller.stop();
+  /// 选中展开：胶囊当帧不透明 + 宽度从静止比例弹簧展开，图标轻弹。
+  void _playSelectIn() {
     if (_reduceMotion) {
-      // 系统「移除动画」：跳过整段 bounce，直接落终态（静止缩放 1.0），
-      // 不产生中间帧回调，也不启动 stretch/spring。
-      // 已在终态时连这一次赋值都不做（`value=` 无条件 notifyListeners，
-      // 会让静止的胶囊白产一帧，§10.4.2）。
-      if (_controller.value != 1.0) _controller.value = 1.0;
+      _setValue(_fade, 1.0);
+      _setValue(_scale, 1.0);
+      _setValue(_iconScale, 1.0);
       return;
     }
-    _controller
-        .animateTo(1.2, duration: _stretchDuration, curve: Curves.easeOutCubic)
-        .then((_) {
-      // 拉伸完成后 spring 弹回（过冲振荡收敛）
-      //
-      // 竞态：`stop()` 会让上一次 `animateTo` 的 Future **立即完成**，其 `.then`
-      // 随即执行并用 spring 覆盖第二次点击刚设的拉伸值 → 快速连点 tab 时动画
-      // 互相打断。故校验自己仍是最新一次 play 才继续驱动，旧的直接放弃
-      // （快速连点仍由最新那次重新起弹，语义不变）。
-      if (mounted && generation == _playGeneration) {
-        _controller.animateWith(
-          _bounceMotion.createSimulation(start: 1.2, end: 1.0),
-        );
-      }
-    });
+    // 当帧即不透明：tab 切换不等淡入（同 Mornye `M3ESelectionIndicator`）。
+    _setValue(_fade, 1.0);
+    _scale.stop();
+    final double start = _scale.value < _restScale ? _restScale : _scale.value;
+    _setValue(_scale, start);
+    _scale.animateWith(
+      _scaleMotion.createSimulation(start: start, end: 1.0),
+    );
+    _playIconPop();
+  }
+
+  /// 离场：胶囊收窄回静止比例 + 快速淡出，图标复位。
+  void _playSelectOut() {
+    if (_reduceMotion) {
+      _setValue(_scale, 0.0);
+      _setValue(_fade, 0.0);
+      _setValue(_iconScale, 1.0);
+      return;
+    }
+    _iconScale.stop();
+    _setValue(_iconScale, 1.0);
+    if (_scale.value <= 0.0) {
+      _setValue(_fade, 0.0);
+      return;
+    }
+    _scale.stop();
+    _scale.animateWith(
+      _scaleMotion.createSimulation(start: _scale.value, end: _restScale),
+    );
+    _fade.stop();
+    _fade.animateWith(
+      _fadeMotion.createSimulation(start: _fade.value, end: 0.0),
+    );
+  }
+
+  /// 图标轻弹：0.9 → 1.0（expressiveSpatialFast，峰值 ~1.01）。
+  void _playIconPop() {
+    if (_reduceMotion) {
+      _setValue(_iconScale, 1.0);
+      return;
+    }
+    _iconScale.stop();
+    _setValue(_iconScale, _iconPopFrom);
+    _iconScale.animateWith(
+      _iconPopMotion.createSimulation(start: _iconPopFrom, end: 1.0),
+    );
+  }
+
+  /// 点击已选中项：胶囊从 [_pressFrom] 弹回 1.0（反馈弹簧）+ 图标轻弹。
+  ///
+  /// 未选中时直接忽略：真正的选中切换由父级重建后 didUpdateWidget（或
+  /// 选中态挂载）走 [_playSelectIn]；若此处抢跑，会把刚展开的宽度打回
+  /// 脉冲起点。
+  void playBounce() {
+    if (!widget.selected) return;
+    if (_reduceMotion) {
+      _setValue(_fade, 1.0);
+      _setValue(_scale, 1.0);
+      _setValue(_iconScale, 1.0);
+      return;
+    }
+    _scale.stop();
+    _scale.value = _pressFrom;
+    _scale.animateWith(
+      _pressMotion.createSimulation(start: _pressFrom, end: 1.0),
+    );
+    _playIconPop();
+  }
+
+  /// 值相等时不赋值 —— `AnimationController.value=` 无条件 notifyListeners，
+  /// 静止时白产一帧（渲染性能 §10.4 第 2 条）。
+  static void _setValue(AnimationController controller, double value) {
+    if (controller.value != value) controller.value = value;
   }
 
   @override
@@ -1499,35 +2331,51 @@ class _CapsuleBounceState extends State<_CapsuleBounce>
     // 背景图模式下隐藏胶囊（与原生覆写行为一致）
     final useBackgroundImage =
         context.watch<ThemeProvider>().useBackgroundImage;
-    final showCapsule = widget.selected && !useBackgroundImage;
 
-    // 胶囊尺寸与 M3 NavigationIndicator 一致（64×32）
+    // 底部导航栏胶囊为 64×32；仅图标横屏 rail 使用更窄的 40×32。
     return SizedBox(
-      width: BottomChromeDimens.navCapsuleWidth,
+      width: widget.indicatorWidth,
       height: 32,
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // 胶囊背景：点击后水平超出回弹（scaleX spring 动画仅作用于此层）
-          AnimatedBuilder(
-            animation: _controller,
-            builder: (context, child) => Transform.scale(
-              scaleX: _controller.value,
-              alignment: Alignment.center,
+          // 胶囊背景：弹簧展开 / 收窄淡出（动画仅作用于此层，图标不随之变形）
+          if (!useBackgroundImage)
+            AnimatedBuilder(
+              animation: _indicator,
+              builder: (context, child) {
+                final double opacity = _fade.value.clamp(0.0, 1.0);
+                final double scaleX = _scale.value;
+                if (opacity <= 0.0 || scaleX <= 0.0) {
+                  return const SizedBox.shrink();
+                }
+                return Opacity(
+                  opacity: opacity,
+                  child: Transform.scale(
+                    scaleX: scaleX,
+                    alignment: Alignment.center,
+                    child: child,
+                  ),
+                );
+              },
               child: Container(
-                width: BottomChromeDimens.navCapsuleWidth,
+                width: widget.indicatorWidth,
                 height: 32,
-                decoration: showCapsule
-                    ? ShapeDecoration(
-                        color: colorScheme.secondaryContainer,
-                        shape: const StadiumBorder(),
-                      )
-                    : null,
+                decoration: ShapeDecoration(
+                  color: colorScheme.secondaryContainer,
+                  shape: const StadiumBorder(),
+                ),
               ),
             ),
+          // 图标：选中 / 重按时轻弹
+          AnimatedBuilder(
+            animation: _iconScale,
+            builder: (context, child) => Transform.scale(
+              scale: _iconScale.value,
+              child: child,
+            ),
+            child: widget.child,
           ),
-          // 图标：保持不动
-          widget.child,
         ],
       ),
     );

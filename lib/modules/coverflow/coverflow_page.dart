@@ -3,13 +3,20 @@ import 'dart:async';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 
 import '../../core/build_flags.dart';
 import '../../core/fx/waves/distortion_wave.dart';
+import '../../core/glass/glass_mode.dart';
+import '../../core/layout/bottom_chrome_scope.dart';
+import '../../core/layout/glass_dock_raise.dart';
+import '../../core/layout/responsive_layout.dart';
+import '../../core/theme/app_dimens.dart';
+import '../../core/utils/app_haptics.dart';
 import '../../core/utils/song_detail_nav.dart';
+import '../../data/repositories/settings_repository.dart';
 import '../../providers/kugou_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
@@ -17,6 +24,8 @@ import '../discover/home_discover_refill.dart';
 import '../personal_fm/personal_fm_core.dart'
     show FmStation, PersonalFmWidgetActions, kFmStations;
 import '../player/full_player_route.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/m3e_sort_sheet.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
 import 'coverflow_source.dart';
 
@@ -38,8 +47,8 @@ int kCoverFlowIndex = 0;
 
 /// 封面流 Tab 页：以 CoverFlow 3D 封面流展示歌单源内容。
 ///
-/// 歌单源由设置页「播放 → 列表与交互 → 封面流」选择（[kCoverFlowSource]，默认
-/// 每日推荐）；私人FM 细分档（红心/探索/小众）摊平为独立源值（口径同
+/// 歌单源可在设置页「播放 → 列表与交互 → 封面流」或本页右上角下拉选择
+/// （[kCoverFlowSource]，默认每日推荐）；私人FM 细分档（红心/探索/小众）摊平为独立源值（口径同
 /// StartupAutoPlaySource），档位映射见 [CoverFlowSource.fmStationIndex]。
 /// 数据复用 [KugouProvider] 既有列表与缓存，不新增 API。
 /// 私人FM / 刷歌推荐在接近列表末尾时自动补货（[_CoverFlowPageState._maybeLoadMore]）；
@@ -198,14 +207,42 @@ class _CoverFlowPageState extends State<CoverFlowPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 液态玻璃开关翻转（含冷启动从持久化载入）时本页必须自己重建：
+    // GlassLayer 只换宿主 Scope，缓存的页面子树不会重跑 build，否则
+    // extendBodyBehindAppBar / 顶栏形态会一直停在旧值。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
     final source = kCoverFlowSource.value;
+    final bool glass = glassAppBarFloats();
     return Scaffold(
-      // 横屏沉浸模式：隐藏顶栏
+      // 玻璃态：竖屏 body 顶到顶栏之下，封面卡片从栏后滚过，玻璃顶栏才有
+      // 真实内容可采样（与 discover/launchpad 等一级页同款）。横屏沉浸态本就
+      // 没有顶栏，此开关无副作用。
+      // 关闭玻璃时为 false，body 从栏底开始，逐像素与改动前一致。
+      extendBodyBehindAppBar: glass || frostAppBarFloats(context),
+      // 横屏沉浸模式：隐藏顶栏。
+      // chrome 必须显式 always：本页只有横向 PageView，纵向滚动通知恒缺席，
+      // auto 会让遮罩永远不出现；而封面本来就铺到栏下，遮罩是有用的衬底。
       appBar: isLandscape
           ? null
-          : ScrollAwareAppBar(title: '封面流', opaque: true),
+          : ScrollAwareAppBar(
+              title: '封面流',
+              opaque: true,
+              chrome: GlassAppBarChrome.always,
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: AppSpacing.sm),
+                  child: _buildSourceButton(source, glass: glass),
+                ),
+              ],
+            ),
       body: Stack(
         children: [
           Positioned.fill(
@@ -250,6 +287,8 @@ class _CoverFlowPageState extends State<CoverFlowPage> {
             },
             ),
           ),
+          // 横屏沉浸态没有顶栏，返回键浮在封面上：玻璃态换成与全站顶栏同款的
+          // 正圆玻璃钮（裸 IconButton 在玻璃页面上很突兀）；非玻璃态保留原样。
           if (isLandscape)
             Positioned(
               top: 0,
@@ -257,17 +296,64 @@ class _CoverFlowPageState extends State<CoverFlowPage> {
               child: SafeArea(
                 bottom: false,
                 right: false,
-                child: IconButton(
-                  key: const ValueKey('coverflow-back'),
-                  tooltip: '返回',
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: widget.onBack ??
-                      () => Navigator.of(context).maybePop(),
-                ),
+                child: glass
+                    ? AppBackButton(
+                        key: const ValueKey('coverflow-back'),
+                        onPressed: widget.onBack ??
+                            () => Navigator.of(context).maybePop(),
+                      )
+                    : IconButton(
+                        key: const ValueKey('coverflow-back'),
+                        tooltip: '返回',
+                        icon: const Icon(Icons.arrow_back),
+                        onPressed: widget.onBack ??
+                            () => Navigator.of(context).maybePop(),
+                      ),
+              ),
+            ),
+          // 横屏沉浸态没有顶栏：右上角同样浮一枚数据源图标钮（与竖屏顶栏
+          // actions 同一颗控件）；48dp 槽位与左上返回键对齐，玻璃态是正圆
+          // 玻璃钮、非玻璃态是淡色图标。
+          if (isLandscape)
+            Positioned(
+              top: 0,
+              right: 0,
+              child: SafeArea(
+                bottom: false,
+                left: false,
+                child: _buildSourceButton(source, glass: glass),
               ),
             ),
         ],
       ),
+    );
+  }
+
+  /// 封面流右上角数据源按钮：图标钮，点击展开下拉菜单。
+  ///
+  /// 与设置页「播放 → 列表与交互 → 封面流 → 歌单源」共用同一条链路：选中后写
+  /// [SettingsRepository.setCoverFlowSourceRaw] 并更新全局 [kCoverFlowSource]，
+  /// 页面 [_CoverFlowPageState._onSourceChanged] 随即复位位置并按新源拉取。
+  /// 非玻璃触屏（M3E 面板）/ 液态玻璃（prism 锚定菜单）/ TV（底部弹层）三态
+  /// 由 [M3ESortButton] 统一承接。
+  Widget _buildSourceButton(CoverFlowSource source, {required bool glass}) {
+    return M3ESortButton<CoverFlowSource>(
+      key: const ValueKey('coverflow-source-dropdown'),
+      glass: glass,
+      tooltip: '切换歌单源',
+      icon: Icons.auto_awesome_motion,
+      current: source,
+      options: [
+        for (final item in CoverFlowSource.values)
+          (value: item, label: item.label),
+      ],
+      onPicked: (next) {
+        if (next == kCoverFlowSource.value) return;
+        AppHaptics.lightImpact(HapticCategory.control);
+        // ignore: discarded_futures
+        SettingsRepository().setCoverFlowSourceRaw(next.rawValue);
+        kCoverFlowSource.value = next;
+      },
     );
   }
 
@@ -663,8 +749,17 @@ class _CoverFlowViewState extends State<_CoverFlowView>
                 ),
               ),
             ),
-          // 顶层：底部歌曲信息文字（绘制在渐变之上）
-          Positioned(left: 0, right: 0, bottom: 0, child: _buildSongInfoBar()),
+          // 顶层：底部歌曲信息文字（绘制在渐变之上）。
+          // 液态玻璃：悬浮胶囊被抬高一整段 Dock 槽位高，信息条必须同量上移，
+          // 否则文字被压在胶囊下（与本地音乐加号同一份连续抬升口径，含收起过渡）。
+          // 门控与胶囊存在性对齐：悬浮形态开关关闭或沉浸（无 Dock/无胶囊）时
+          // resolveGlassDockRaise 恒返回 0，逐像素回落到旧行为。
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: _glassDockRaiseForInfoBar(context),
+            child: _buildSongInfoBar(),
+          ),
         ],
       ),
     );
@@ -853,6 +948,20 @@ class _CoverFlowViewState extends State<_CoverFlowView>
   /// 底部歌曲信息条：透明度绑定滑动进度（[_pageNotifier]），
   /// 顺序过渡——上一首先完全淡出，下一首才开始淡入（非同时交叉）。
   /// 独立订阅 page 通道：拖动/吸附每帧只重建本条，不连坐页面其他部分。
+  /// 信息条应让出的玻璃 Dock 抬升量（dp，见底部 [Positioned] 处的说明）。
+  ///
+  /// 与悬浮胶囊同一份口径：[resolveGlassDockRaise] 按 Dock 收起进度连续衰减，
+  /// 收起/恢复全程文字与胶囊保持恒定间隙。门控与胶囊存在性对齐：悬浮形态
+  /// 开关关闭（回落底部常驻条，不渲染胶囊）或沉浸（无 Dock）时返回 0。
+  double _glassDockRaiseForInfoBar(BuildContext context) {
+    if (!kSecondaryPlayerEnabled.value) return 0.0;
+    return resolveGlassDockRaise(
+      glassShell: kLiquidGlassSupported && kLiquidGlassEnabled.value,
+      chromeCollapse: BottomChromeScope.chromeCollapseOf(context),
+      dockSlotHeight: glassDockSlotHeight,
+    );
+  }
+
   Widget _buildSongInfoBar() {
     return ValueListenableBuilder<double>(
       valueListenable: _pageNotifier,

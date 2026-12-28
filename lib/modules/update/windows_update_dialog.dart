@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 
 import 'release_info.dart';
@@ -193,8 +193,8 @@ class _WindowsUpdateDialogState extends State<_WindowsUpdateDialog> {
           child: const Text('项目地址'),
         ),
         M3ETextButton(
-          onPressed: _installing ? null : () => openUpdateWebPage(updateMirrorWebsiteUrl),
-          child: const Text('镜像下载网站'),
+          onPressed: _installing ? null : () => openUpdateWebPage(updateOfficialWebsiteUrl),
+          child: const Text('官网'),
         ),
         if (_downloading)
           M3ETextButton(

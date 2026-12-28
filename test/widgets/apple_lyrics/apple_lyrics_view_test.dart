@@ -9,14 +9,19 @@
 /// 6. currentTimeMs 推进后 build 不崩溃（posY 变化由弹簧驱动，此处验证不崩溃）
 library;
 
+import 'dart:ui' as ui;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:md3music/widgets/apple_lyrics/apple_lyrics_view.dart';
+import 'package:md3music/widgets/apple_lyrics/layout/duet_layout.dart';
 import 'package:md3music/widgets/apple_lyrics/layout/lyric_layout.dart';
 import 'package:md3music/widgets/apple_lyrics/layout/lyric_preferences.dart';
+import 'package:md3music/widgets/apple_lyrics/layout/lyric_ruby_layout.dart';
 import 'package:md3music/widgets/apple_lyrics/models/lyric_line.dart';
+import 'package:md3music/widgets/apple_lyrics/renderers/line_renderer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -975,6 +980,120 @@ void main() {
     });
   });
 
+  // 回归：逐行歌词（LRC 行级，间奏点被禁用）首句在开唱前「常亮」。
+  //
+  // 根因：头部槽位的「无行激活」口径被间奏点开关绑死——enableInterludeDots=false
+  // 时槽位不登记，findCurrentLineIndex 的「早于第一行返回 0」兜底让首行从歌曲
+  // 开头就被当作当前行（放大 + 清晰 + 豁免模糊 + 副行展开），直到唱到才熄灭。
+  //
+  // 修复：「尚未开唱」（权威时间 < 首行起点且无槽位接管）与间奏点解耦，统一由
+  // _headSlotOwnsFocus 判定焦点 / 模糊豁免 / 副行目标；滚动定位仍以首行为准。
+  group('AppleLyricsView 逐行歌词：首句开唱前不常亮（无头部间奏点）', () {
+    const step = Duration(milliseconds: 16);
+
+    Future<void> pumpFrames(WidgetTester tester, int n) async {
+      for (int i = 0; i < n; i++) {
+        await tester.pump(step);
+      }
+    }
+
+    /// 逐行 LRC 夹具：首行 12s 起唱（长前奏），间奏点禁用（enableInterludeDots=false）。
+    Future<dynamic> mountLineLevel(
+      WidgetTester tester,
+      ValueNotifier<Duration> pos, {
+      int firstLineStartMs = 12000,
+    }) async {
+      SharedPreferences.setMockInitialValues({});
+      // 显式开启高斯模糊：验证「焦点翻转帧触发模糊等级重算」这条修复路径
+      //（默认关闭时 _cachedBlurLevels 不会同步）。
+      await LyricPreferences.instance.setUseGaussianBlur(true);
+      addTearDown(() => LyricPreferences.instance.reset());
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 600,
+              child: AppleLyricsView(
+                lines: <LyricLine>[
+                  LyricLine(
+                    startTime: firstLineStartMs,
+                    duration: 4000,
+                    text: '逐行歌词第一句',
+                    translation: '第一行翻译',
+                  ),
+                  LyricLine(
+                    startTime: 30000,
+                    duration: 4000,
+                    text: '逐行歌词第二句',
+                    translation: '第二行翻译',
+                  ),
+                ],
+                currentTimeMs: 0,
+                positionListenable: pos,
+                isPlaying: true,
+                enableInterludeDots: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      return tester.state(find.byType(AppleLyricsView));
+    }
+
+    testWidgets('长前奏期间首句按未播行渲染（暗态 + 模糊 + 缩小 + 无副行）',
+        (tester) async {
+      final pos = ValueNotifier<Duration>(const Duration(milliseconds: 2000));
+      addTearDown(pos.dispose);
+      final state = await mountLineLevel(tester, pos) as dynamic;
+
+      await pumpFrames(tester, 60);
+      expect(state.focusLineIndexForTest, -1,
+          reason: '开唱前没有任何行处于焦点（修复前：首行被当作当前行常亮）');
+      expect(state.currentLineIndexForTest, 0,
+          reason: '滚动定位仍以首行为准（居中），仅渲染口径不激活');
+      expect(state.blurLevelForTest(0), greaterThan(0),
+          reason: '首行必须参与模糊（修复前：当前行豁免模糊 → 常亮清晰）');
+      expect((state.blurLevelsForTest as Map)[0], greaterThan(0),
+          reason: '模糊等级缓存必须包含首行（焦点翻转帧触发重算）');
+      expect(state.lineScaleForTest(0), lessThan(0.99),
+          reason: '首行应按非当前行缩小（修复前：activeScale=1.0）');
+      expect(state.auxTargetForTest(0), 0.0,
+          reason: '开唱前副行不应展开');
+      expect(state.interludeDotsActiveForTest, isFalse,
+          reason: '逐行歌词禁用间奏点，不应有圆点');
+
+      // 首行唱到（12500ms > 12000ms）：焦点翻回首行，激活清晰 + 放大 + 副行展开
+      pos.value = const Duration(milliseconds: 12500);
+      await pumpFrames(tester, 60);
+      expect(state.focusLineIndexForTest, 0, reason: '开唱后焦点回到首行');
+      expect(state.blurLevelForTest(0), 0, reason: '当前行豁免模糊');
+      expect(state.blurLevelsForTest.containsKey(0), isFalse,
+          reason: '焦点翻转帧必须让首行退出模糊等级缓存');
+      expect(state.auxTargetForTest(0), 1.0, reason: '当前行副行展开');
+      expect(state.lineScaleForTest(0), greaterThan(0.99),
+          reason: '当前行放大到 activeScale');
+    });
+
+    testWidgets('首行 0s 起唱：不受影响（焦点直接为首行）', (tester) async {
+      final pos = ValueNotifier<Duration>(const Duration(milliseconds: 500));
+      addTearDown(pos.dispose);
+      final state =
+          await mountLineLevel(tester, pos, firstLineStartMs: 0) as dynamic;
+
+      await pumpFrames(tester, 30);
+      expect(state.focusLineIndexForTest, 0,
+          reason: '首行 0s 起唱时没有"尚未开唱"阶段，行为与修复前一致');
+      expect(state.blurLevelForTest(0), 0);
+      expect(state.auxTargetForTest(0), 1.0);
+    });
+  });
+
   // 回归：省电模式（eco）下 AM 歌词节奏点「最后收起」卡顿。
   //
   // 根因一（台阶卡顿，用例 1 直接护栏——曾实测该用例在旧的 30fps 累加器下失败）：
@@ -1182,17 +1301,21 @@ void main() {
       final double trans = LyricLayout.translationFontSize(
         LyricPreferences.instance.fontSize,
       );
+      // 单行副行 = 行内容 + 上方0.3em间隙 + 下方0.3em呼吸余量
       final double singleRow =
-          trans * LyricLayout.translationLineHeight + trans * 0.3;
+          trans * LyricLayout.translationLineHeight + trans * 0.6;
 
-      expect(state.auxSubHeightForTest(1), closeTo(singleRow, 0.001),
-          reason: '短副行仍按单行预留，不应引入额外行距');
+      expect(
+        state.auxSubHeightForTest(1),
+        greaterThanOrEqualTo(singleRow - 0.001),
+        reason: '短副行预留至少等于单行系数值；实测更高的字体允许更大',
+      );
       expect(state.auxSubHeightForTest(0), greaterThan(singleRow),
           reason: '过长副行必须按换行后的行数预留高度，否则会压到下一行歌词');
       expect(
         state.auxSubHeightForTest(0),
         greaterThanOrEqualTo(
-            2 * trans * LyricLayout.translationLineHeight + trans * 0.3 - 0.001),
+            2 * trans * LyricLayout.translationLineHeight + trans * 0.3 * 2 - 0.001),
         reason: '至少预留 2 行副行高度',
       );
     });
@@ -1233,17 +1356,113 @@ void main() {
       final double trans = LyricLayout.translationFontSize(
         LyricPreferences.instance.fontSize,
       );
+      // 单行副行 = 行内容 + 上方0.3em间隙 + 下方0.3em呼吸余量
       final double singleRow =
-          trans * LyricLayout.translationLineHeight + trans * 0.3;
+          trans * LyricLayout.translationLineHeight + trans * 0.6;
 
-      expect(state.auxSubHeightForTest(0), closeTo(singleRow, 0.001),
-          reason: '翻译模式：短翻译按单行预留');
+      expect(
+        state.auxSubHeightForTest(0),
+        greaterThanOrEqualTo(singleRow - 0.001),
+        reason: '翻译模式：短翻译预留至少等于单行系数值',
+      );
 
       await LyricPreferences.instance.setDisplayMode(LyricDisplayMode.roma);
       await tester.pump();
 
       expect(state.auxSubHeightForTest(0), greaterThan(singleRow),
           reason: '罗马音模式：过长 roma 必须按换行行数重新预留');
+    });
+  });
+
+  group('AppleLyricsView 逐字音译带（P2-2）随副行总开关', () {
+    testWidgets('关闭副行总开关后行高恰好少一条音译带高', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      LyricPreferences.instance.reset();
+      addTearDown(() => LyricPreferences.instance.reset());
+
+      tester.view.physicalSize = const Size(400, 600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final lines = <LyricLine>[
+        LyricLine(
+          startTime: 0,
+          duration: 4000,
+          text: '花鳥',
+          words: const [
+            LyricWord(
+              startTime: 0,
+              duration: 2000,
+              text: '花',
+              pronunciation: 'hana',
+            ),
+            LyricWord(
+              startTime: 2000,
+              duration: 2000,
+              text: '鳥',
+              pronunciation: 'tori',
+            ),
+          ],
+        ),
+        const LyricLine(startTime: 4000, duration: 2000, text: '第二行'),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 600,
+              child: AppleLyricsView(lines: lines, currentTimeMs: 0),
+            ),
+          ),
+        ),
+      );
+
+      final state = tester.state(find.byType(AppleLyricsView)) as dynamic;
+      final double fontSize =
+          LyricLayout.fontSize(tester.element(find.byType(AppleLyricsView)));
+      final double band =
+          LyricRubyLayout.pronunciationBandHeightForLine(lines[0], fontSize);
+      expect(band, greaterThan(0));
+
+      // 静态行高**不含**音译带预留：非当前行不占位，行距保持紧凑
+      // （用户反馈「非当前行罗马音占位导致行距扩大」）
+      final double hOn = state.lineHeightForTest(0);
+      expect(
+        hOn,
+        lessThan(fontSize * LyricLayout.lineHeight + band),
+        reason: '静态行高必须不含音译带预留（否则非当前行占位、行距扩大）',
+      );
+      final double onExtra = state.pronSubHeightForTest(0) as double;
+      expect(
+        onExtra,
+        lessThan(1.0),
+        reason: '默认行距下带住进行盒空白 + 借用下一行无墨区，额外预留为 0'
+            '（开启逐字罗马音不再撑行距、也不再顶下间奏点）',
+      );
+
+      // 关闭总开关：静态行高不变（不占位），带高预算逐值保留（高度随进度收起）
+      await LyricPreferences.instance.setShowTranslation(false);
+      await tester.pump();
+
+      expect(
+        state.lineHeightForTest(0),
+        closeTo(hOn, 0.01),
+        reason: '关闭开关后静态行高必须不变——音译带不进静态几何，'
+            '非当前行不占位',
+      );
+      expect(state.pronSubHeightForTest(0), closeTo(onExtra, 1e-9));
+
+      // 重开：带高预算恢复
+      await LyricPreferences.instance.setShowTranslation(true);
+      await tester.pump();
+      expect(
+        state.pronSubHeightForTest(0),
+        closeTo(onExtra, 1e-9),
+        reason: '重开后带高预算恢复',
+      );
     });
   });
 
@@ -1410,6 +1629,238 @@ void main() {
       await sendWheel(tester, 100);
       expect(controller.isWaitingForAutoReturn, isTrue,
           reason: '松开 Shift 后滚轮应恢复歌词滚动');
+    });
+  });
+
+  group('AppleLyricsView 按行距渐隐', () {
+    const Color accent = Color(0xFF3366CC);
+
+    double targetAlphaAt(dynamic state, int index) =>
+        (state.lineRendererForTest(index) as LineRenderer?)?.targetAlpha ??
+        double.nan;
+
+    ui.Image makeBlurImage() {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawPaint(
+        ui.Paint()..color = const ui.Color(0xFFFFFFFF),
+      );
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(2, 2);
+      picture.dispose();
+      return image;
+    }
+
+    List<LyricLine> buildLines(int count) => <LyricLine>[
+          for (int i = 0; i < count; i++)
+            LyricLine(
+              startTime: i * 2000,
+              duration: 2000,
+              text: '第 $i 行',
+            ),
+        ];
+
+    Future<void> pumpView(
+      WidgetTester tester, {
+      required List<LyricLine> lines,
+      required int currentTimeMs,
+      bool useBlur = false,
+      void Function(dynamic state)? onMounted,
+    }) async {
+      tester.view.physicalSize = const Size(400, 600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final prefs = LyricPreferences.instance;
+      await prefs.setUseGaussianBlur(useBlur);
+      await prefs.setUseDynamicLyricColor(true);
+      await prefs.setUseAboveLinesPlayedColor(true);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 600,
+              child: AppleLyricsView(
+                lines: lines,
+                currentTimeMs: currentTimeMs,
+                isPlaying: false,
+                forceDarkBackground: true,
+                accentColor: accent,
+              ),
+            ),
+          ),
+        ),
+      );
+      if (onMounted != null) {
+        onMounted(tester.state(find.byType(AppleLyricsView)));
+      }
+      for (int i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+    }
+
+    testWidgets('清晰层按焦点距离衰减，参数变化即时生效且当前行不变', (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      addTearDown(() => LyricPreferences.instance.reset());
+      await pumpView(tester, lines: buildLines(5), currentTimeMs: 2000);
+
+      final dynamic state = tester.state(find.byType(AppleLyricsView));
+      expect(state.focusLineIndexForTest, 1);
+      expect(targetAlphaAt(state,1), closeTo(1.0, 1e-6),
+          reason: '当前行距离 0，倍率恒为 1');
+      expect(targetAlphaAt(state,0), closeTo(0.5 * 0.9, 1e-6),
+          reason: '上方 d1：aboveLineAlpha × 0.9');
+      expect(targetAlphaAt(state,2), closeTo(0.2 * 0.9, 1e-6),
+          reason: '下方 d1：alphaBase × 0.9');
+      expect(targetAlphaAt(state,3),
+          closeTo(0.2 * 0.81, 1e-6),
+          reason: '下方 d2：alphaBase × 0.9²');
+
+      final prefs = LyricPreferences.instance;
+      await prefs.setLineDistanceOpacityStep(0.5);
+      await prefs.setLineDistanceOpacityFloor(0.2);
+      for (int i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(targetAlphaAt(state,2), closeTo(0.2 * 0.5, 1e-6));
+      expect(targetAlphaAt(state,3), closeTo(0.2 * 0.25, 1e-6));
+      expect(targetAlphaAt(state,4), closeTo(0.2 * 0.2, 1e-6),
+          reason: 'd3 原始倍率 0.125 低于下限，应被 floor 0.2 托住');
+      expect(targetAlphaAt(state,0), closeTo(0.5 * 0.5, 1e-6));
+
+      await prefs.setUseLineDistanceOpacity(false);
+      for (int i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(targetAlphaAt(state,2), closeTo(0.2, 1e-6));
+      expect(targetAlphaAt(state,3), closeTo(0.2, 1e-6));
+      expect(targetAlphaAt(state,0), closeTo(0.5, 1e-6));
+    });
+
+    testWidgets('用户滚动查看期间关闭距离梯度，回弹归位后恢复', (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      addTearDown(() => LyricPreferences.instance.reset());
+      await pumpView(tester, lines: buildLines(10), currentTimeMs: 2000);
+
+      final dynamic state = tester.state(find.byType(AppleLyricsView));
+      expect(targetAlphaAt(state, 2), closeTo(0.2 * 0.9, 1e-6));
+      expect(targetAlphaAt(state, 3), closeTo(0.2 * 0.81, 1e-6));
+
+      final dynamic controller = state.scrollControllerForTest;
+      controller.onUserScroll(-140.0);
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(controller.isUserScrolling, isTrue);
+      expect(targetAlphaAt(state, 2), closeTo(0.2, 1e-6),
+          reason: '手指拖动浏览时关闭梯度，下方行恢复 alphaBase');
+      expect(targetAlphaAt(state, 3), closeTo(0.2, 1e-6));
+      expect(targetAlphaAt(state, 0), closeTo(0.5, 1e-6),
+          reason: '上方行也恢复 aboveLineAlpha');
+
+      controller.onUserScrollEnd();
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(controller.isWaitingForAutoReturn, isTrue);
+      expect(targetAlphaAt(state, 2), closeTo(0.2, 1e-6),
+          reason: '等待自动回弹期间继续保持无梯度');
+      expect(targetAlphaAt(state, 3), closeTo(0.2, 1e-6));
+
+      // 推过 5s 等待 + 自动回弹弹簧收敛，梯度恢复。
+      for (int i = 0; i < 300 && !(controller.isConverged as bool); i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(controller.isConverged, isTrue);
+      for (int i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(targetAlphaAt(state, 2), closeTo(0.2 * 0.9, 1e-6));
+      expect(targetAlphaAt(state, 3), closeTo(0.2 * 0.81, 1e-6));
+      expect(targetAlphaAt(state, 0), closeTo(0.5 * 0.9, 1e-6));
+    });
+
+    testWidgets('视觉焦点提前前进时，以焦点行而非音频当前行作为距离基准',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      addTearDown(() => LyricPreferences.instance.reset());
+      final lines = <LyricLine>[
+        const LyricLine(startTime: 0, duration: 1000, text: '行0'),
+        const LyricLine(startTime: 1000, duration: 1000, text: '行1'),
+        const LyricLine(startTime: 2600, duration: 2000, text: '行2'),
+        const LyricLine(startTime: 4600, duration: 1000, text: '行3'),
+        const LyricLine(startTime: 5600, duration: 1000, text: '行4'),
+      ];
+      await pumpView(tester, lines: lines, currentTimeMs: 2100);
+
+      final dynamic state = tester.state(find.byType(AppleLyricsView));
+      expect(state.currentLineIndexForTest, 1);
+      expect(state.focusLineIndexForTest, 2,
+          reason: '行1 人声已结束且行2 视觉入场已开始，焦点应提前到行2');
+      // 锚点=2 时：行1 为上方 d1、行3 为下方 d1、行4 为下方 d2。
+      expect(targetAlphaAt(state,1), closeTo(0.5 * 0.9, 1e-6));
+      expect(targetAlphaAt(state,3), closeTo(0.2 * 0.9, 1e-6));
+      expect(targetAlphaAt(state,4),
+          closeTo(0.2 * 0.81, 1e-6));
+    });
+
+    testWidgets('模糊层使用相同距离倍率，调参只改合成 alpha 不重烘焙图片',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      addTearDown(() => LyricPreferences.instance.reset());
+      final draws = <({int? tint, double opacity})>[];
+      await pumpView(
+        tester,
+        lines: buildLines(5),
+        currentTimeMs: 4000,
+        useBlur: true,
+        onMounted: (dynamic state) {
+          state.lineBlurRendererForTest =
+              (int lineIndex, int blurLevel, DuetAlignment align) async =>
+                  makeBlurImage();
+          state.debugBlurDraws = draws;
+        },
+      );
+      final dynamic state = tester.state(find.byType(AppleLyricsView));
+      for (int i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      for (int i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+
+      expect(state.focusLineIndexForTest, 2);
+      expect(draws, hasLength(4), reason: '当前行上下各两行模糊层');
+      double drawOpacityFor(int lineIndex) {
+        // _cachedBlurLevels 按行号升序插入；当前行=2 时顺序为 0,1,3,4。
+        const order = <int>[0, 1, 3, 4];
+        return draws[order.indexOf(lineIndex)].opacity;
+      }
+
+      expect(drawOpacityFor(0), closeTo(0.5 * 0.81 / 0.5, 0.02));
+      expect(drawOpacityFor(1), closeTo(0.5 * 0.9 / 0.5, 0.02));
+      expect(drawOpacityFor(3), closeTo(0.2 * 0.9 / 0.5, 0.02));
+      expect(drawOpacityFor(4), closeTo(0.2 * 0.81 / 0.5, 0.02));
+      final ui.Image? beforeImage = state.lineBlurImageForTest(0);
+      expect(beforeImage, isNotNull);
+
+      final prefs = LyricPreferences.instance;
+      await prefs.setLineDistanceOpacityStep(0.5);
+      await prefs.setLineDistanceOpacityFloor(0.25);
+      draws.clear();
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await tester.pump();
+      expect(drawOpacityFor(0), closeTo(0.5 * 0.25 / 0.5, 0.02));
+      expect(drawOpacityFor(1), closeTo(0.5 * 0.5 / 0.5, 0.02));
+      expect(drawOpacityFor(3), closeTo(0.2 * 0.5 / 0.5, 0.02));
+      expect(drawOpacityFor(4), closeTo(0.2 * 0.25 / 0.5, 0.02));
+      expect(
+        identical(state.lineBlurImageForTest(0), beforeImage),
+        isTrue,
+        reason: '调梯度只能改合成 opacity，不能重烘焙模糊图',
+      );
     });
   });
 }

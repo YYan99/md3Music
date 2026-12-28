@@ -45,6 +45,26 @@ class LyricScrollController {
   /// 用户是否正在拖动
   bool _isUserScrolling = false;
 
+  /// 歌词选择模式期间抑制自动跟随与自动回弹。
+  ///
+  /// 置 true 时立即停住弹簧残余运动、保持当前画面位置不动，[setCurrentLine]
+  /// 不再夺取滚动目标，[tick] 不再推进 5s 自动回弹倒计时——选择模式画面
+  /// 静止供逐行选择；退出选择模式后置回 false 并清掉拖动标记。
+  bool _suppressFollow = false;
+  bool get suppressFollow => _suppressFollow;
+  set suppressFollow(bool value) {
+    if (_suppressFollow == value) return;
+    _suppressFollow = value;
+    if (value) {
+      _posYSpring.setPosition(_posYSpring.position, 0);
+    } else {
+      // 选择期边缘自动滚动走 onUserScroll（置 _isUserScrolling），而长按松手
+      // 不走垂直拖拽的 onUserScrollEnd；退出时必须清掉，否则后续 setCurrentLine
+      // 会一直以为用户在拖动而拒绝跟随。
+      _isUserScrolling = false;
+    }
+  }
+
   /// 自动回弹剩余倒计时（毫秒），<=0 且 _autoReturned=false 时表示等待回弹
   double _autoReturnRemainingMs = 0;
 
@@ -76,6 +96,7 @@ class LyricScrollController {
   bool _cachedIsSeeking = false;
   int _cachedIntervalMs = -1;
   bool _cachedIsInterludeActive = false;
+  bool _cachedIsEndOfSong = false;
 
   /// 视口高度
   double get viewportHeight => _viewportHeight;
@@ -86,9 +107,15 @@ class LyricScrollController {
   /// 用户是否正在手动拖动歌词
   bool get isUserScrolling => _isUserScrolling;
 
-  /// 是否在等待自动回弹（用户松手后、倒计时结束前）
+  /// 是否在等待自动回弹（用户松手后、倒计时结束前）。
+  ///
+  /// 选择模式（suppressFollow）下倒计时被 tick 冻结，若不在此排除，
+  /// 该值恒 true → isConverged 恒 false → 视图 Ticker 满帧空转。
   bool get isWaitingForAutoReturn =>
-      !_isUserScrolling && !_autoReturned && _autoReturnRemainingMs > 0;
+      !_isUserScrolling &&
+      !_autoReturned &&
+      !suppressFollow &&
+      _autoReturnRemainingMs > 0;
 
   /// v3 优化：scroll controller 是否已收敛
   /// （无用户滚动、无等待回弹、posY 弹簧已稳定）。
@@ -151,14 +178,15 @@ class LyricScrollController {
     int intervalMs = 0,
     double lineTop = -1,
     bool isInterludeActive = false,
+    bool isEndOfSong = false,
     bool snap = false,
   }) {
     _currentLineIndex = index;
     _currentLineHeight = lineHeight;
     _currentLineTop = lineTop >= 0 ? lineTop : index * lineHeight;
-    _applySpringParams(isSeeking, intervalMs, isInterludeActive);
+    _applySpringParams(isSeeking, intervalMs, isInterludeActive, isEndOfSong);
     // 用户滚动期间不强制 setTarget，等 5s 倒计时结束后自动回弹到最新行
-    if (!_isUserScrolling && _autoReturned) {
+    if (!_isUserScrolling && _autoReturned && !suppressFollow) {
       final double targetY = targetYForLine(index, lineHeight, lineTop: lineTop);
       if (snap && _viewportHeight > 0) {
         // 快速连切兜底：直接切行，不产生弹簧过渡
@@ -182,26 +210,37 @@ class LyricScrollController {
 
   /// 应用弹簧参数
   ///
-  /// 优先级：seeking > 间奏 > 普通。
+  /// - 曲终模式（P2-4）：固定 stiffness=140, damping=22（LyricKt `medium`）
   /// - seeking 模式：固定 stiffness=90, damping=15
   /// - 间奏模式：固定 stiffness=40, damping=10（更柔和，跟随占位收起）
   /// - 普通模式：stiffness = LyricLayout.posYNormalStiffness(intervalMs)，
   ///   damping = LyricLayout.posYNormalDamping(stiffness)
+  ///
+  /// 优先级：曲终 > seeking > 间奏 > 普通。曲终最高，因为它是明确的终态，
+  /// 不该被暂停态的 seeking 参数覆盖。
   void _applySpringParams(bool isSeeking, int intervalMs,
-      [bool isInterludeActive = false]) {
+      [bool isInterludeActive = false, bool isEndOfSong = false]) {
     // P1-D: 输入未变时直接早退（_onTick 每帧调用，intervalMs 只在行切换时变）。
     // 跳过 math.pow（posYNormalStiffness）与 setParams；参数未变时 setParams
     // 本就无效果（运动中才重新初始化求解器），早退不改变弹簧行为。
     if (isSeeking == _cachedIsSeeking &&
         intervalMs == _cachedIntervalMs &&
-        isInterludeActive == _cachedIsInterludeActive) {
+        isInterludeActive == _cachedIsInterludeActive &&
+        isEndOfSong == _cachedIsEndOfSong) {
       return;
     }
     _cachedIsSeeking = isSeeking;
     _cachedIntervalMs = intervalMs;
     _cachedIsInterludeActive = isInterludeActive;
+    _cachedIsEndOfSong = isEndOfSong;
 
-    if (isSeeking) {
+    if (isEndOfSong) {
+      // 曲终优先级最高：无论播放/暂停，末行都用同一套稳定参数收敛停住。
+      // 若让 seeking 抢先，暂停态（isSeeking=true）会把曲终参数覆盖成 90/15，
+      // 末行在收尾处会继续微动。
+      _currentStiffness = LyricLayout.posYEndOfSongStiffness;
+      _currentDamping = LyricLayout.posYEndOfSongDamping;
+    } else if (isSeeking) {
       _currentStiffness = LyricLayout.posYSeekingStiffness;
       _currentDamping = LyricLayout.posYSeekingDamping;
     } else if (isInterludeActive) {
@@ -231,7 +270,13 @@ class LyricScrollController {
   ///   → targetY = -(0 + 20 - 210) = 190
   double targetYForLine(int lineIndex, double lineHeight, {double lineTop = -1}) {
     final double top = lineTop >= 0 ? lineTop : lineIndex * lineHeight;
-    return -(top + lineHeight / 2 - _viewportHeight * LyricLayout.alignPosition);
+    final double raw =
+        -(top + lineHeight / 2 - _viewportHeight * LyricLayout.alignPosition);
+    return LyricLayout.clampTargetYToKeepLineTopVisible(
+      targetY: raw,
+      lineTop: top,
+      viewportHeight: _viewportHeight,
+    );
   }
 
   /// 用户手动滚动（拖动）
@@ -275,7 +320,7 @@ class LyricScrollController {
     // 距离 = velocity * 0.3s，clamp 到 ±300px（AMLL 标准 200-400px）
     final double inertiaDistance =
         (velocity * 0.3).clamp(-300.0, 300.0);
-    if (inertiaDistance.abs() > 5) {
+    if (!suppressFollow && inertiaDistance.abs() > 5) {
       // 用当前位置 + 惯性距离作为新 target，并注入速度
       // setPosition 会把 target 设为 position，所以先 setPosition 注入速度，
       // 再 setTarget 偏移 target（setTarget 会保留当前 velocity）
@@ -296,7 +341,10 @@ class LyricScrollController {
   /// 同时负责推进自动回弹倒计时（用户停止滚动后 5000ms）。
   bool tick(double dt) {
     // 推进自动回弹倒计时（仅在用户停止滚动且尚未回弹时）
-    if (!_isUserScrolling && !_autoReturned && _autoReturnRemainingMs > 0) {
+    if (!_isUserScrolling &&
+        !_autoReturned &&
+        _autoReturnRemainingMs > 0 &&
+        !suppressFollow) {
       _autoReturnRemainingMs -= dt * 1000;
       if (_autoReturnRemainingMs <= 0) {
         _autoReturnRemainingMs = 0;
@@ -319,6 +367,23 @@ class LyricScrollController {
       lineTop: _currentLineTop,
     );
     _posYSpring.setTarget(targetY);
+  }
+
+  /// 立即回弹到当前行（不等剩余的自动回弹倒计时）。
+  ///
+  /// 退出歌词选择模式时使用：选择期间画面静止（[suppressFollow] 冻结了
+  /// 跟随与回弹），关闭后应立即回到当前行而非等倒计时到期。弹簧平滑滚回
+  /// （setTarget，非瞬移）；[onAutoReturn] 照常触发（模糊恢复等挂此回调）。
+  /// 选择模式切层重排行位时整体平移滚动位置（保持按下行在屏幕上原位不动），
+  /// 仅在抑制跟随期间生效，平移后目标同步为当前位置。
+  void shiftPosition(double delta) {
+    if (!_suppressFollow || delta == 0) return;
+    _posYSpring.setPosition(_posYSpring.position + delta, 0);
+  }
+
+  void returnToCurrentLineNow() {
+    _returnToCurrentLine();
+    _autoReturnRemainingMs = 0;
   }
 
   /// 判断手势是否为点击
@@ -347,7 +412,9 @@ class LyricScrollController {
     _currentLineHeight = 0;
     _currentLineTop = 0;
     _autoReturned = true;
+    suppressFollow = false;
     _autoReturnRemainingMs = 0;
     _initialJumpDone = false;
+    _suppressFollow = false;
   }
 }

@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:dpad/dpad.dart';
 import 'package:m3e_core/m3e_core.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 
 import '../../core/build_flags.dart';
@@ -12,7 +12,10 @@ import '../../core/utils/app_toast.dart';
 import '../../providers/blacklist_provider.dart';
 import '../../providers/kugou_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
+import '../../widgets/glass/glass_dialog.dart';
+import '../../widgets/glass/glass_tab_bar.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 
 /// 内容黑名单管理：双 Tab（歌曲「不感兴趣」/ 歌手「已屏蔽歌手」），
 /// 展示/移除黑名单条目。黑名单内容不会出现在猜你喜欢、每日推荐等推荐场景中
@@ -72,29 +75,15 @@ class _BlacklistPageState extends State<BlacklistPage>
   Future<void> _confirmRemove(KugouBlacklistEntry entry) async {
     final isSong = entry.label != 'singer';
     final name = entry.displayName(isSong ? _unnamedFallbacks[0] : _unnamedFallbacks[1]);
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(isSong ? '撤销不感兴趣' : '取消屏蔽歌手'),
-        content: Text(
-          isSong
-              ? '确定撤销对「$name」的不感兴趣吗？这首歌可能会再次出现在推荐中。'
-              : '确定取消屏蔽歌手「$name」吗？该歌手可能会再次出现在推荐中。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(ctx).colorScheme.error,
-            ),
-            child: Text(isSong ? '确认撤销' : '取消屏蔽'),
-          ),
-        ],
-      ),
+      title: isSong ? '撤销不感兴趣' : '取消屏蔽歌手',
+      content: isSong
+          ? '确定撤销对「$name」的不感兴趣吗？这首歌可能会再次出现在推荐中。'
+          : '确定取消屏蔽歌手「$name」吗？该歌手可能会再次出现在推荐中。',
+      confirmText: isSong ? '确认撤销' : '取消屏蔽',
+      destructive: true,
+      filled: false,
     );
     if (confirmed != true || !mounted) return;
     await _remove(entry);
@@ -123,22 +112,51 @@ class _BlacklistPageState extends State<BlacklistPage>
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<BlacklistProvider>();
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('黑名单管理'),
-        bottom: TabBar(
-          controller: _tabController,
-          tabs: [
-            for (var i = 0; i < _labels.length; i++)
-              Tab(text: _tabTitle(i, provider)),
-          ],
-        ),
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层覆盖整条顶栏（含页签条）；黑名单列表顶部让出顶栏高度，滚动内容
+    // 从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost
+        ? glassTopContentInset(context, bottomBarHeight: kTextTabBarHeight)
+        : 0;
+    final PreferredSizeWidget tabBar = GlassTabBar(
+      labels: [
+        for (var i = 0; i < _labels.length; i++)
+          _tabTitle(i, provider),
+      ],
+      selectedIndex: _tabController.index,
+      // 横滑时父页不一定重绘，指示器交给组件自己跟 controller 走。
+      indexAnimation: _tabController.animation,
+      indexOf: () => _tabController.index,
+      onSelect: (index) => _tabController.animateTo(index),
+      materialBuilder: () => TabBar(
+        controller: _tabController,
+        tabs: [
+          for (var i = 0; i < _labels.length; i++)
+            Tab(text: _tabTitle(i, provider)),
+        ],
       ),
+    );
+    return Scaffold(
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(
+              context,
+              leading: glassBackLeading(context),
+              title: const Text('黑名单管理'),
+              bottom: tabBar,
+            )
+          : AppBar(
+              leading: glassBackLeading(context),
+              title: const Text('黑名单管理'),
+              bottom: tabBar,
+            ),
       body: ContentWidth(
         child: TabBarView(
           controller: _tabController,
           children: [
-            for (final label in _labels) _buildTab(context, label, provider),
+            for (final label in _labels)
+              _buildTab(context, label, provider, topInset),
           ],
         ),
       ),
@@ -157,6 +175,7 @@ class _BlacklistPageState extends State<BlacklistPage>
     BuildContext context,
     String label,
     BlacklistProvider provider,
+    double topInset,
   ) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
@@ -165,6 +184,7 @@ class _BlacklistPageState extends State<BlacklistPage>
       return _buildHint(
         cs,
         tt,
+        topInset: topInset,
         icon: Icons.lock_outline,
         text: '当前未登录，登录后可管理黑名单',
       );
@@ -175,12 +195,13 @@ class _BlacklistPageState extends State<BlacklistPage>
     final error = provider.errorOf(label);
     final entries = provider.entries(label);
     if (error != null && entries.isEmpty) {
-      return _buildErrorState(context, cs, tt, label);
+      return _buildErrorState(context, cs, tt, label, topInset);
     }
     if (provider.isLoaded(label) && entries.isEmpty) {
       return _buildHint(
         cs,
         tt,
+        topInset: topInset,
         icon: label == 'singer'
             ? Icons.visibility_off_outlined
             : Icons.thumb_down_off_alt,
@@ -191,7 +212,7 @@ class _BlacklistPageState extends State<BlacklistPage>
     return Md3PullToRefresh(
       onRefresh: () => _refresh(label),
       child: ListView.builder(
-        padding: const EdgeInsets.all(AppSpacing.lg),
+        padding: EdgeInsets.all(AppSpacing.lg).copyWith(top: AppSpacing.lg + topInset),
         itemCount: entries.length + (provider.hasMore(label) ? 1 : 0) + 1,
         itemBuilder: (context, i) {
           // 首行：拉取失败但已有内容时的错误横幅（含重试）
@@ -216,9 +237,10 @@ class _BlacklistPageState extends State<BlacklistPage>
     ColorScheme cs,
     TextTheme tt,
     String label,
+    double topInset,
   ) {
     return ListView(
-      padding: const EdgeInsets.all(AppSpacing.xxl),
+      padding: EdgeInsets.all(AppSpacing.xxl).copyWith(top: AppSpacing.xxl + topInset),
       children: [
         const Gap(AppSpacing.xxl),
         Icon(
@@ -323,10 +345,11 @@ class _BlacklistPageState extends State<BlacklistPage>
     TextTheme tt, {
     required IconData icon,
     required String text,
+    double topInset = 0,
     String? hint,
   }) {
     return ListView(
-      padding: const EdgeInsets.all(AppSpacing.xxl),
+      padding: EdgeInsets.all(AppSpacing.xxl).copyWith(top: AppSpacing.xxl + topInset),
       children: [
         const Gap(AppSpacing.xxl),
         Icon(icon, size: 48, color: cs.onSurfaceVariant.withValues(alpha: 0.4)),

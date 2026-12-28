@@ -1,10 +1,12 @@
 import '../../core/layout/adaptive_navigator.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 
+import '../../core/glass/glass_mode.dart';
 import '../../core/utils/app_toast.dart';
+import '../../core/utils/artwork_url.dart';
 import '../../core/utils/tab_snap_physics.dart';
 import '../../data/models/song.dart';
 import '../../providers/kugou_provider.dart';
@@ -18,6 +20,8 @@ import '../artist/artist_detail_page.dart';
 import '../player/mv_player_page.dart';
 import '../player/secondary_mini_player.dart';
 import '../playlist/playlist_page.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
+import '../../widgets/glass/glass_tab_bar.dart';
 
 /// 编辑精选详情页。
 ///
@@ -223,27 +227,73 @@ class _IpDetailPageState extends State<IpDetailPage>
 
   // ---------- UI ----------
 
+  /// 玻璃态滚动内容顶部应让出的高度：状态栏 + 工具栏 + 页签条。
+  ///
+  /// 高度取 [GlassTabBar.glassHeight]（= 玻璃态 `preferredSize`），与组件自己
+  /// 声明的高度同源；不用 `prism.NavigationDock.heightOf(context) + 8` 近似，
+  /// 免得两处口径差一截后页签压住首行。
+  ///
+  /// 内衬下沉进各 tab 的滚动视图，而不是在 body 顶部放固定占位：后者会让内容
+  /// 永远滚不到页签背后（`938392c4` 修本地音乐时的同一结论）。
+  double get _glassTabTopInset {
+    final bool glass = glassAppBarFloats();
+    // 毛玻璃顶栏（与液态玻璃互斥）：栏体同样浮在内容上，页签条在毛玻璃下
+    // 仍是普通 Material TabBar（高度 kTextTabBarHeight，非玻璃 Dock 高度）。
+    if (!glass && !frostAppBarFloats(context)) return 0;
+    return MediaQuery.viewPaddingOf(context).top +
+        kToolbarHeight +
+        (glass ? GlassTabBar.glassHeight : kTextTabBarHeight);
+  }
+
   @override
   Widget build(BuildContext context) {
+    // 液态玻璃开关翻转（含冷启动从持久化载入）时本页必须自己重建：
+    // GlassLayer 只换宿主 Scope，缓存的页面子树不会重跑 build，否则
+    // extendBodyBehindAppBar / 顶栏透明度 / 顶部内衬会一直停在旧值
+    // （charts_page.dart 的同一条教训）。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
+    // 玻璃态：栏体透明 + body 顶到栏下，页签背后才有滚动内容可被玻璃采样。
+    final bool glass = glassAppBarFloats();
     return Scaffold(
-      appBar: AppBar(
+      // body 延伸到顶栏之下：这是「页签能透出背后内容」的前提。
+      extendBodyBehindAppBar: glass || frostAppBarFloats(context),
+      // 五件套统一走 [glassAppBar]。本页顶栏有页签条（bottom），遮罩只能
+      // 盖到「状态栏 + 工具栏」，否则页签被糊住、透不出下方内容。
+      appBar: glassAppBar(
+        context,
+        leading: glassBackLeading(context),
+        maskHeight: glassAppBarMaskHeight(context),
         title: Text(
           widget.title?.isNotEmpty == true ? widget.title! : '编辑精选详情',
           style: Theme.of(
             context,
           ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
         ),
-        bottom: TabBar(
-          controller: _tabController,
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          tabs: const [
-            Tab(text: '音乐'),
-            Tab(text: '专辑'),
-            Tab(text: '视频'),
-            Tab(text: '歌手'),
-            Tab(text: '歌单'),
-          ],
+        bottom: GlassTabBar(
+          labels: const ['音乐', '专辑', '视频', '歌手', '歌单'],
+          selectedIndex: _tabController.index,
+          // 横滑时父页不一定重绘，指示器交给组件自己跟 controller 走。
+          indexAnimation: _tabController.animation,
+          indexOf: () => _tabController.index,
+          onSelect: (index) => _tabController.animateTo(index),
+          materialBuilder: () => TabBar(
+            controller: _tabController,
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
+            tabs: const [
+              Tab(text: '音乐'),
+              Tab(text: '专辑'),
+              Tab(text: '视频'),
+              Tab(text: '歌手'),
+              Tab(text: '歌单'),
+            ],
+          ),
         ),
       ),
       body: SecondaryMiniPlayerHost(
@@ -276,7 +326,10 @@ class _IpDetailPageState extends State<IpDetailPage>
       final songs = _songs;
       if (songs.isEmpty && _zoneHome == null) return _empty('暂无音乐');
       return ListView(
-        padding: const EdgeInsets.only(bottom: 24),
+        padding: EdgeInsets.only(
+          top: _glassTabTopInset,
+          bottom: glassBottomContentInset(context, min: 24),
+        ),
         children: [
           if (_zoneHome != null) _buildZoneHeader(),
           ...List.generate(songs.length, (i) {
@@ -371,7 +424,12 @@ class _IpDetailPageState extends State<IpDetailPage>
       if (albums.isEmpty) return _empty('暂无专辑');
       final cs = Theme.of(context).colorScheme;
       return PinchableGridView(
-        padding: const EdgeInsets.all(12),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          _glassTabTopInset + 12,
+          12,
+          glassBottomContentInset(context, min: 12),
+        ),
         spacing: 12.0,
         childAspectRatio: 0.78,
         itemCount: albums.length,
@@ -428,7 +486,12 @@ class _IpDetailPageState extends State<IpDetailPage>
       if (videos.isEmpty) return _empty('暂无视频');
       final cs = Theme.of(context).colorScheme;
       return ListView.separated(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          _glassTabTopInset + 16,
+          16,
+          glassBottomContentInset(context, min: 16),
+        ),
         itemCount: videos.length,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, i) {
@@ -521,7 +584,12 @@ class _IpDetailPageState extends State<IpDetailPage>
       final artists = _artists;
       if (artists.isEmpty) return _empty('暂无歌手');
       return ListView.separated(
-        padding: const EdgeInsets.all(8),
+        padding: EdgeInsets.fromLTRB(
+          8,
+          _glassTabTopInset + 8,
+          8,
+          glassBottomContentInset(context, min: 8),
+        ),
         itemCount: artists.length,
         separatorBuilder: (_, _) => const Divider(height: 1, indent: 72),
         itemBuilder: (context, i) {
@@ -588,7 +656,12 @@ class _IpDetailPageState extends State<IpDetailPage>
       if (playlists.isEmpty) return _empty('暂无歌单');
       final cs = Theme.of(context).colorScheme;
       return ListView.separated(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          _glassTabTopInset + 16,
+          16,
+          glassBottomContentInset(context, min: 16),
+        ),
         itemCount: playlists.length,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, i) {
@@ -703,7 +776,9 @@ class _IpDetailPageState extends State<IpDetailPage>
       'sizable_image_url',
     ]) {
       final v = m[key];
-      if (v is String && v.isNotEmpty) return v.replaceAll('{size}', '400');
+      if (v is String && v.isNotEmpty) {
+        return resolveArtworkUriForPlatform(v, fallbackSize: 400);
+      }
     }
     return null;
   }

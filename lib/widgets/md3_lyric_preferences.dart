@@ -125,17 +125,17 @@ class Md3LyricPreferences extends ChangeNotifier {
   /// 自定义字体（[Md3LyricFontSource.custom]）是否加载成功。
   ///
   /// 面板提示「已应用自定义字体 / 字体加载失败」必须用它：
-  /// [effectiveFontFamily] 在 Windows 的 system 档也非 null（内置思源黑体），
+  /// [effectiveFontFamily] 在 Windows 的 system 档也非 null（内置 MD3MusicSans 字体），
   /// 用它判断会把「回落到默认字体」误报成「自定义字体已生效」。
   bool get customFontLoaded => _loadedCustomFontFamily != null;
 
   /// 当前生效的 fontFamily（传给 TextPainter 的 TextStyle）：
-  /// - [Md3LyricFontSource.system]：Windows 返回内置思源黑体（与全局 UI 同族，
+  /// - [Md3LyricFontSource.system]：Windows 返回内置 MD3MusicSans 字体（与全局 UI 同族，
   ///   否则「还原所有设置」后歌词会掉到引擎兜底字形）；其他平台返回 null，
   ///   让 Flutter 走系统字体链
   /// - [Md3LyricFontSource.bundled]：已废弃（内置 SimHei 已移除），等同 system
   /// - [Md3LyricFontSource.custom]：返回 [_loadedCustomFontFamily]，
-  ///   加载失败时降级为对应平台默认字体（Windows = 内置思源黑体）
+  ///   加载失败时降级为对应平台默认字体（Windows = 内置 MD3MusicSans 字体）
   String? get effectiveFontFamily {
     switch (_fontSource) {
       case Md3LyricFontSource.system:
@@ -241,15 +241,48 @@ class Md3LyricPreferences extends ChangeNotifier {
     await prefs.setString(_keyDisplayMode, mode.name);
   }
 
+  /// 按当前歌曲的副歌词数据能力解析「应当显示哪一种」。口径与 AM 播放页一致：
+  ///
+  /// - 翻译、罗马音都有 → 翻译（默认）
+  /// - 只有罗马音（粤语/纯音译歌常见）→ 罗马音
+  /// - 只有翻译，或两者都没有 → 翻译
+  Md3LyricDisplayMode resolveDisplayMode({
+    required bool hasTranslation,
+    required bool hasRoma,
+  }) {
+    if (hasTranslation) return Md3LyricDisplayMode.translation;
+    if (hasRoma) return Md3LyricDisplayMode.roma;
+    return Md3LyricDisplayMode.translation;
+  }
+
+  /// 切歌/歌词加载完成后，按当前歌曲能力自动校正 [displayMode]。
+  ///
+  /// 只校正「显示哪一种」，**不动** [showAuxiliary] 开关态：模式始终对齐这
+  /// 首歌实际有的副行数据——只有音译就保持音译，两者都有才用默认翻译；
+  /// 开关关着也不强行改成翻译，避免音译-only 的歌关闭后图标指向不存在的翻译。
+  Future<void> syncDisplayModeToCapability({
+    required bool hasTranslation,
+    required bool hasRoma,
+  }) async {
+    final target = resolveDisplayMode(
+      hasTranslation: hasTranslation,
+      hasRoma: hasRoma,
+    );
+    if (_displayMode == target) return;
+    await setDisplayMode(target);
+  }
+
   /// 设置自定义字体文件路径并立即尝试加载注册。
   Future<void> setCustomFontPath(String? path) async {
-    if (_customFontPath == path) return;
+    final pathChanged = _customFontPath != path;
     _customFontPath = path;
     final prefs = await SharedPreferences.getInstance();
     if (path != null) {
       await prefs.setString(_keyCustomFontPath, path);
+      // 路径相同也必须重新加载：Android 端同功能字体落盘文件名固定，
+      // 换字体时旧路径内容已被覆盖。
       await _tryLoadCustomFont();
-    } else {
+    } else if (pathChanged) {
       await prefs.remove(_keyCustomFontPath);
       _loadedCustomFontFamily = null;
       notifyListeners();

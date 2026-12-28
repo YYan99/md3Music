@@ -23,6 +23,7 @@ import '../sheet/song_sheet_sheet.dart';
 import 'comments_view.dart';
 import 'song_accompany_sheet.dart';
 import 'song_ranking_sheet.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 
 /// 歌曲信息页：展示当前播放歌曲的音频格式（采样频率/位深/码率/声道）与
 /// USB 独占输出开关（与设置页共用同一 [UsbExclusiveSection]，信息保持一致）。
@@ -203,9 +204,25 @@ class _SongInfoPageState extends State<SongInfoPage> {
       _refreshSourceFormat();
     }
 
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层；信息列表顶部让出顶栏高度，滚动内容从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost ? glassTopContentInset(context) : 0;
+
     return Scaffold(
-      appBar: AppBar(title: const Text('歌曲信息')),
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(
+              context,
+              leading: glassBackLeading(context),
+              title: const Text('歌曲信息'),
+            )
+          : AppBar(
+              leading: glassBackLeading(context),
+              title: const Text('歌曲信息'),
+            ),
       body: ListView(
+        padding: frost ? EdgeInsets.only(top: topInset) : null,
         children: [
           _buildSongHeader(song, colorScheme, textTheme),
           // 本地/云盘歌曲：在线信息（匹配记忆 / 专辑 / 歌手 / 评论入口）

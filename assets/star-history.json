@@ -1,84 +1,5 @@
 [
   {
-    "date": "2026-08-21",
-    "stars": 200
-  },
-  {
-    "date": "2026-08-22",
-    "stars": 204,
-    "daily_growth": 4
-  },
-  {
-    "date": "2026-08-23",
-    "stars": 209,
-    "daily_growth": 5
-  },
-  {
-    "date": "2026-08-24",
-    "stars": 215,
-    "daily_growth": 6
-  },
-  {
-    "date": "2026-08-25",
-    "stars": 221,
-    "daily_growth": 6
-  },
-  {
-    "date": "2026-08-26",
-    "stars": 224,
-    "daily_growth": 3
-  },
-  {
-    "date": "2026-08-27",
-    "stars": 229,
-    "daily_growth": 5
-  },
-  {
-    "date": "2026-08-28",
-    "stars": 231,
-    "daily_growth": 2
-  },
-  {
-    "date": "2026-08-29",
-    "stars": 235,
-    "daily_growth": 4
-  },
-  {
-    "date": "2026-08-30",
-    "stars": 244,
-    "daily_growth": 9
-  },
-  {
-    "date": "2026-08-31",
-    "stars": 257,
-    "daily_growth": 13
-  },
-  {
-    "date": "2026-09-01",
-    "stars": 263,
-    "daily_growth": 6
-  },
-  {
-    "date": "2026-09-02",
-    "stars": 272,
-    "daily_growth": 9
-  },
-  {
-    "date": "2026-09-03",
-    "stars": 276,
-    "daily_growth": 4
-  },
-  {
-    "date": "2026-09-04",
-    "stars": 278,
-    "daily_growth": 2
-  },
-  {
-    "date": "2026-09-05",
-    "stars": 282,
-    "daily_growth": 4
-  },
-  {
     "date": "2026-09-06",
     "stars": 288,
     "daily_growth": 6
@@ -347,5 +268,185 @@
     "date": "2026-11-18",
     "stars": 1477,
     "daily_growth": 12
+  },
+  {
+    "date": "2026-11-19",
+    "stars": 1491,
+    "daily_growth": 14
+  },
+  {
+    "date": "2026-11-20",
+    "stars": 1502,
+    "daily_growth": 11
+  },
+  {
+    "date": "2026-11-21",
+    "stars": 1510,
+    "daily_growth": 8
+  },
+  {
+    "date": "2026-11-22",
+    "stars": 1521,
+    "daily_growth": 11
+  },
+  {
+    "date": "2026-11-23",
+    "stars": 1531,
+    "daily_growth": 10
+  },
+  {
+    "date": "2026-11-24",
+    "stars": 1551,
+    "daily_growth": 20
+  },
+  {
+    "date": "2026-11-25",
+    "stars": 1561,
+    "daily_growth": 10
+  },
+  {
+    "date": "2026-11-26",
+    "stars": 1570,
+    "daily_growth": 9
+  },
+  {
+    "date": "2026-11-27",
+    "stars": 1579,
+    "daily_growth": 9
+  },
+  {
+    "date": "2026-11-28",
+    "stars": 1591,
+    "daily_growth": 12
+  },
+  {
+    "date": "2026-11-29",
+    "stars": 1601,
+    "daily_growth": 10
+  },
+  {
+    "date": "2026-11-30",
+    "stars": 1611,
+    "daily_growth": 10
+  },
+  {
+    "date": "2026-12-03",
+    "stars": 1634,
+    "daily_growth": 23
+  },
+  {
+    "date": "2026-12-04",
+    "stars": 1649,
+    "daily_growth": 15
+  },
+  {
+    "date": "2026-12-05",
+    "stars": 1656,
+    "daily_growth": 7
+  },
+  {
+    "date": "2026-12-06",
+    "stars": 1663,
+    "daily_growth": 7
+  },
+  {
+    "date": "2026-12-07",
+    "stars": 1679,
+    "daily_growth": 16
+  },
+  {
+    "date": "2026-12-08",
+    "stars": 1697,
+    "daily_growth": 18
+  },
+  {
+    "date": "2026-12-09",
+    "stars": 1715,
+    "daily_growth": 18
+  },
+  {
+    "date": "2026-12-10",
+    "stars": 1726,
+    "daily_growth": 11
+  },
+  {
+    "date": "2026-12-11",
+    "stars": 1742,
+    "daily_growth": 16
+  },
+  {
+    "date": "2026-12-12",
+    "stars": 1751,
+    "daily_growth": 9
+  },
+  {
+    "date": "2026-12-13",
+    "stars": 1766,
+    "daily_growth": 15
+  },
+  {
+    "date": "2026-12-14",
+    "stars": 1780,
+    "daily_growth": 14
+  },
+  {
+    "date": "2026-12-15",
+    "stars": 1788,
+    "daily_growth": 8
+  },
+  {
+    "date": "2026-12-16",
+    "stars": 1791,
+    "daily_growth": 3
+  },
+  {
+    "date": "2026-12-17",
+    "stars": 1795,
+    "daily_growth": 4
+  },
+  {
+    "date": "2026-12-18",
+    "stars": 1804,
+    "daily_growth": 9
+  },
+  {
+    "date": "2026-12-19",
+    "stars": 1817,
+    "daily_growth": 13
+  },
+  {
+    "date": "2026-12-20",
+    "stars": 1827,
+    "daily_growth": 10
+  },
+  {
+    "date": "2026-12-21",
+    "stars": 1835,
+    "daily_growth": 8
+  },
+  {
+    "date": "2026-12-22",
+    "stars": 1847,
+    "daily_growth": 12
+  },
+  {
+    "date": "2026-12-23",
+    "stars": 1859,
+    "daily_growth": 12
+  },
+  {
+    "date": "2026-12-24",
+    "stars": 1868,
+    "daily_growth": 9
+  },
+  {
+    "date": "2026-12-25",
+    "stars": 1876,
+    "daily_growth": 8
+  },
+  {
+    "date": "2026-12-28",
+    "stars": 1906,
+    "daily_growth": 30
   }
 ]

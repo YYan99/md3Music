@@ -624,6 +624,27 @@ public class SimpleExoPlayer extends BasePlayer
     return player.getAudioSessionId();
   }
 
+  // MD3Music fork（issue #254）：焦点持有状态透传（ExoPlayer 接口新增方法）。
+  @Override
+  public boolean hasAudioFocus() {
+    blockUntilConstructorFinished();
+    return player.hasAudioFocus();
+  }
+
+  // MD3Music fork（D2b）：透传 owner 代发焦点请求。
+  @Override
+  public void requestAudioFocusOnly() {
+    blockUntilConstructorFinished();
+    player.requestAudioFocusOnly();
+  }
+
+  // MD3Music fork（D1）：透传配置 apply。
+  @Override
+  public void applyFocusConfig() {
+    blockUntilConstructorFinished();
+    player.applyFocusConfig();
+  }
+
   @Override
   public void setAuxEffectInfo(AuxEffectInfo auxEffectInfo) {
     blockUntilConstructorFinished();

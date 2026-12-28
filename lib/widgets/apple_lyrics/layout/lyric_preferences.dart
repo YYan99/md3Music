@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/services/windows_default_font.dart';
+import '../../flowing_background_style.dart';
+import 'lyric_aux_animation.dart';
 import 'lyric_aux_scope.dart';
 
 /// 歌词字体来源枚举（与全局 [FontSource] 解耦，允许歌词使用与 UI 不同的字体）。
@@ -34,6 +36,21 @@ enum LyricDisplayMode { translation, roma }
 ///
 /// 与 [LyricFontSource] / [LyricDisplayMode] 一样，持久化时存 `name`，未知值回退默认。
 enum LyricFillMode { classic, sweep }
+
+/// 歌词动态颜色的「赋色方式」（二选一，仅 AM 播放器 + 开启「歌词动态颜色」时生效）。
+///
+/// - [LyricFillStyle.lineUniform]：整行赋色（默认，历史行为）——当前行统一使用
+///   「白 × 混色比例 + 封面提取色」混色，字内渐变只改透明度。
+/// - [LyricFillStyle.wordGradient]：渐变赋色——当前行字内渐变的**未播端**
+///   用未经混色的封面取色、**已播端**过渡到纯白，唱到之处封面色"过曝"
+///   成白色，产生光学感。
+/// - [LyricFillStyle.backgroundBloom]：背景增透——条带取色源改为**当前行背后
+///   的实拍背景色**（模糊封面 / 流光背景 + 蒙版层），经提亮加饱和后供过曝
+///   曲线使用，光学观感为"背后背景色过曝偏向白色"；需向视图注入采样 key
+///   （见 AppleLyricsView.backgroundSamplerKey），未注入时退回封面提取色。
+///
+/// 与 [LyricFillMode] 一样，持久化时存 `name`，未知值回退默认。
+enum LyricFillStyle { lineUniform, wordGradient, backgroundBloom }
 
 /// 辉光触发判定模式：自适应 or 固定时长。
 ///
@@ -64,6 +81,13 @@ String lyricPositionLabel(LyricPosition position) => switch (position) {
       LyricPosition.left => '置左',
       LyricPosition.center => '居中',
       LyricPosition.right => '置右',
+    };
+
+/// 赋色方式的中文标签（设置页二选一下拉条目）。
+String lyricFillStyleLabel(LyricFillStyle style) => switch (style) {
+      LyricFillStyle.lineUniform => '整行赋色',
+      LyricFillStyle.wordGradient => '渐变赋色',
+      LyricFillStyle.backgroundBloom => '背景增透',
     };
 
 /// 歌词显示偏好设置（字号 + 行间距 + 字体）。
@@ -101,6 +125,22 @@ class LyricPreferences extends ChangeNotifier {
   /// 这是公式 `(fontSize / defaultFontSize) * lineSpacing` 中的分母，
   /// 保持 15px 不变。改动此值会影响所有用户计算出的实际行高。
   static const double defaultFontSize = 15;
+
+  /// 「整体字号偏移」范围与默认值（P2-8）。
+  ///
+  /// 该值**不改主行字号**，只按比例缩放**歌词副行**（翻译 / 罗马音）字号，
+  /// 即「副行整体大一点但主行不变」。缩放比 = `(fontSize + offset) / fontSize`，
+  /// 下限 0.6（低于此副行会跌破可读下限，失去意义）。
+  ///
+  /// 注意：**间奏点不跟随本偏移**——它是独立元素，尺寸只由主行字号与
+  /// 它自己的三个系数（半径 / 间距 / 起始位置）决定。
+  static const double minTextSizeOffset = -10;
+  static const double maxTextSizeOffset = 20;
+  static const double defaultTextSizeOffset = 0;
+
+  /// 整体字号缩放的比率下限（对应 LyricKt 的 `.coerceAtLeast(.5f)`，
+  /// 本仓收紧到 0.6 以免副行跌破 12px 可读下限）。
+  static const double minTextSizeScale = 0.6;
 
   /// 用户首选项的字号默认值（px）
   ///
@@ -268,6 +308,52 @@ class LyricPreferences extends ChangeNotifier {
   /// 原 `factor*0.8+0.2` / `factor*0.2+0.2`，升级后视觉不变。
   static const double defaultUnplayedOpacity = 0.4;
 
+  // ============== 按行距渐隐（透明度梯度） ==============
+
+  /// 按行距渐隐总开关（默认开启）。
+  static const bool defaultUseLineDistanceOpacity = true;
+
+  /// 距离衰减系数：每远一行乘一次该倍率（默认 0.90，100% = 不衰减）。
+  static const double minLineDistanceOpacityStep = 0.50;
+  static const double maxLineDistanceOpacityStep = 1.00;
+  static const double defaultLineDistanceOpacityStep = 0.90;
+
+  /// 远端透明度下限：距离较远时最低保留的倍率（范围正中 = 0.25）。
+  static const double minLineDistanceOpacityFloor = 0.0;
+  static const double maxLineDistanceOpacityFloor = 0.50;
+  static const double defaultLineDistanceOpacityFloor = 0.25;
+
+  // ============== 副行（翻译/罗马音/注音）亮度 ==============
+  //
+  // 副行此前 alpha 恒为「主行档位 alpha × 0.5」，用户无法单独调节。
+  // 这里给它自己的已播/未播档位，默认值取历史的 0.5 倍关系，升级后视觉不变。
+  // 支持「跟随主行」开关：关闭时才用这里的绝对值，开启时保持旧行为
+  //（副行 = 主行 × [auxOpacityScale]）。
+
+  /// 副行 alpha 相对主行的倍率（历史行为，也是「跟随主行」时的口径）。
+  static const double auxOpacityScale = 0.5;
+
+  /// 副行「跟随主行亮度」默认开启（= 升级前行为）。
+  static const bool defaultAuxFollowsMain = true;
+
+  /// 副行已播亮度下限。
+  static const double minAuxPlayedOpacity = 0.0;
+
+  /// 副行已播亮度上限。
+  static const double maxAuxPlayedOpacity = 1.0;
+
+  /// 副行已播亮度默认值：主行已播 1.0 × 0.5 = 0.5（与历史观感一致）。
+  static const double defaultAuxPlayedOpacity = 0.5;
+
+  /// 副行未播亮度下限。
+  static const double minAuxUnplayedOpacity = 0.0;
+
+  /// 副行未播亮度上限。
+  static const double maxAuxUnplayedOpacity = 1.0;
+
+  /// 副行未播亮度默认值：主行未播 0.4 × 0.5 = 0.2（与历史观感一致）。
+  static const double defaultAuxUnplayedOpacity = 0.2;
+
   // ============== Windows 便携版歌词动画参数（用户实调值即默认/中轴） ======
   //
   // 用户把便携版「歌词动画」页调到了自己满意的手感，这里把这些值固化为
@@ -395,14 +481,14 @@ class LyricPreferences extends ChangeNotifier {
   static double get defaultCascadeDecayXForCurrentPlatform =>
       Platform.isWindows || Platform.isAndroid ? 1.00 : defaultCascadeDecayX;
 
-  /// 辉光固定时长（默认 500ms，范围 100~900 关于 500 对称）。
-  /// 下沿从原来的 500 放宽到 100，让默认值居中而不是贴死在滑条最左端。
+  /// 辉光固定时长（默认 1000ms，Android/Windows 范围 100~2000ms）。
+  /// 下沿从原来的 500 放宽到 100，上沿拓展到 2000ms 以覆盖慢歌长音。
   static double get minGlowFixedThresholdMsForCurrentPlatform =>
       Platform.isWindows || Platform.isAndroid ? 100 : minGlowFixedThresholdMs;
   static double get maxGlowFixedThresholdMsForCurrentPlatform =>
-      Platform.isWindows || Platform.isAndroid ? 900 : maxGlowFixedThresholdMs;
+      maxGlowFixedThresholdMs;
   static double get defaultGlowFixedThresholdMsForCurrentPlatform =>
-      Platform.isWindows || Platform.isAndroid ? 500 : defaultGlowFixedThresholdMs;
+      defaultGlowFixedThresholdMs;
 
   /// 歌词模糊强度（默认 1.0，范围 0.5~1.5 关于 1.0 对称）。
   /// 下沿保留 0.5（再小等于关闭模糊的死档）；上沿由 2.0 收到 1.5，
@@ -524,8 +610,8 @@ class LyricPreferences extends ChangeNotifier {
   /// 0.15 = 历史行为（85% 白 + 15% 封面提取色），确保升级后视觉不变。
   static const double defaultDynamicColorMixRatio = 0.15;
 
-  /// 上方已播行是否跟随已播颜色的默认值（默认关闭 = 历史行为）。
-  static const bool defaultUseAboveLinesPlayedColor = false;
+  /// 上方已播行是否跟随已播颜色的默认值（默认开启）。
+  static const bool defaultUseAboveLinesPlayedColor = true;
 
   // ============== 歌词辉光强度 ==============
 
@@ -551,16 +637,15 @@ class LyricPreferences extends ChangeNotifier {
 
   /// 辉光字符缩放开关默认值。
   ///
-  /// true = 历史行为：强调字凸起时放大（最高 1.12×）并左右外扩。
-  /// false = 只停掉放大与水平外扩，仍保留上浮、正弦浮层与辉光呼吸——
-  /// 让不喜欢"字被顶大"的用户能保留发光但不要弹跳。
-  static const bool defaultGlowCharScale = true;
+  /// false = 默认关闭：只停掉放大与水平外扩，仍保留上浮、正弦浮层与辉光呼吸。
+  /// true = 强调字凸起时放大（最高 1.12×）并左右外扩。
+  static const bool defaultGlowCharScale = false;
 
   // ============== 字体柔边抗锯齿开关 ==============
 
   /// 歌词字体柔边抗锯齿开关默认值。
   ///
-  /// false = 历史行为（字形按系统抗锯齿锐利绘制）。
+  /// false = 默认关闭：历史行为（字形按系统抗锯齿锐利绘制）。
   /// true = 给 AM 歌词与翻译副行的字形边缘叠加极小半径柔化，
   /// 观感更柔滑（见 `LyricLayout.paintStyle`）。
   static const bool defaultSoftEdgeAntiAlias = false;
@@ -637,6 +722,7 @@ class LyricPreferences extends ChangeNotifier {
   // ============== SharedPreferences keys ==============
 
   static const String _keyFontSize = 'lyric_font_size';
+  static const String _keyTextSizeOffset = 'lyric_text_size_offset';
   static const String _keyLineSpacing = 'lyric_line_spacing';
   static const String _keyFontWeight = 'lyric_font_weight';
   static const String _keyUseGaussianBlur = 'lyric_use_gaussian_blur';
@@ -651,14 +737,37 @@ class LyricPreferences extends ChangeNotifier {
   static const String _keyGlowCharScale = 'lyric_glow_char_scale';
   static const String _keySoftEdgeAntiAlias = 'lyric_soft_edge_antialias';
   static const String _keyUseFlowingBackground = 'lyric_use_flowing_background';
+  static const String _keyFlowingBackgroundStyle =
+      'lyric_flowing_background_style';
+  static const String _keyPearMeshBlurScale = 'lyric_pear_mesh_blur_scale';
   static const String _keyFontSource = 'lyric_font_source';
   static const String _keyCustomFontPath = 'lyric_custom_font_path';
   static const String _keyCustomTextColor = 'lyric_custom_text_color';
   static const String _keyShowTranslation = 'lyric_show_translation';
   static const String _keyDisplayMode = 'lyric_display_mode';
+
+  /// 注音（Ruby / 振假名）总开关。
+  ///
+  /// 日语歌词的汉字上方会挂一行小字读音。它是**独立于副行**的一条带子：
+  /// 副行（翻译/罗马音）在正文下方，注音在正文上方，因此不能复用
+  /// [_keyShowTranslation]。此前没有任何入口能关掉它，只能靠歌词源恰好不带
+  /// 假名；本键补上这个开关。
+  static const String _keyShowRuby = 'lyric_show_ruby';
+
+  /// 注音默认值：**开启**（= 引入本开关前的行为，升级后观感不变）。
+  static const bool defaultShowRuby = true;
   static const String _keyUseDuetLayout = 'lyric_use_duet_layout';
   static const String _keyLyricPosition = 'lyric_position';
   static const String _keyLineBalance = 'lyric_line_balance';
+
+  /// 中英文自动间距开关（P2-3）：CJK 与拉丁/数字之间插入全角空格。
+  static const String _keyAutoSpace = 'lyric_auto_space';
+
+  /// 中英文自动间距默认值：**开启**。
+  ///
+  /// 与 `lineBalance`（默认开）不同：自动间距是纯排版修正，不改变行数与
+  /// 断行策略，只在已有文字之间插入视觉间隙，对既有用户无破坏性影响。
+  static const bool defaultAutoSpace = true;
   static const String _keyEcoMode = 'lyric_eco_mode';
   static const String _keyUseDynamicLyricColor = 'lyric_dynamic_color';
   static const String _keyDynamicColorMixRatio =
@@ -678,6 +787,8 @@ class LyricPreferences extends ChangeNotifier {
   static const String _keyStaggerFromCurrentLine =
       'lyric_stagger_from_current';
   static const String _keyFillMode = 'lyric_fill_mode';
+  static const String _keyFillStyle = 'lyric_fill_style';
+  static const String _keyGradientFillRatio = 'lyric_gradient_fill_ratio';
   static const String _keyHideLyricCredits = 'lyric_hide_credits';
   static const String _keyCreditPattern = 'lyric_credit_pattern';
   static const String _keyInterludeDotsStartX = 'lyric_interlude_dots_start_x';
@@ -685,49 +796,68 @@ class LyricPreferences extends ChangeNotifier {
   static const String _keyInterludeDotSpacing = 'lyric_interlude_dot_spacing';
   static const String _keyPlayedOpacity = 'lyric_played_opacity';
   static const String _keyUnplayedOpacity = 'lyric_unplayed_opacity';
+  static const String _keyLineDistanceOpacity = 'lyric_line_distance_opacity';
+  static const String _keyLineDistanceOpacityStep =
+      'lyric_line_distance_opacity_step';
+  static const String _keyLineDistanceOpacityFloor =
+      'lyric_line_distance_opacity_floor';
   static const String _keyAuxScope = 'lyric_aux_scope';
+  static const String _keyAuxAnim = 'lyric_aux_anim';
+  // 副行亮度（P2-1/P2-2 后副行含翻译/罗马音/注音三类，统一走这两个键）
+  static const String _keyAuxFollowsMain = 'lyric_aux_follows_main';
+  static const String _keyAuxPlayedOpacity = 'lyric_aux_played_opacity';
+  static const String _keyAuxUnplayedOpacity = 'lyric_aux_unplayed_opacity';
 
   // ============== 当前值 ==============
 
   double _fontSize = defaultFontSizeForCurrentPlatform;
   double _lineSpacing = defaultLineSpacingForCurrentPlatform;
+  // 整体字号偏移（P2-8）：只缩放派生字号，不改主行字号
+  double _textSizeOffset = defaultTextSizeOffset;
   int _fontWeight = defaultFontWeightForCurrentPlatform;
-  bool _useGaussianBlur = false;
+  bool _useGaussianBlur = true;
   // 歌词模糊强度倍数（默认 1.0 = 历史行为）
   double _blurIntensity = defaultBlurIntensityForCurrentPlatform;
   // 模糊等级交叉淡入淡出（默认关闭 = 保持原有硬切）
   bool _blurLevelCrossfade = false;
   // 交叉淡入淡出时长（ms，默认 500）
   double _blurLevelFadeMs = defaultBlurLevelFadeMs;
-  // 提前换行（默认关闭 = 严格按 next.startTime 切行）
-  bool _earlyLineSwitch = false;
+  // 提前换行（默认开启）
+  bool _earlyLineSwitch = true;
   // 当前行入场时旧模糊图的褪去时长（ms，默认 600）
   double _entryBlurFadeMs = defaultEntryBlurFadeMs;
-  bool _useGlowEffect = false;
+  bool _useGlowEffect = true;
   // 辉光强度倍数（默认 1.0 = 历史行为）
   double _glowIntensity = defaultGlowIntensityForCurrentPlatform;
-  // 辉光字符缩放开关（默认开启 = 历史行为：凸起放大 + 左右外扩）
+  // 辉光字符缩放开关（默认关闭：只停掉放大与左右外扩，保留上浮与辉光）
   bool _glowCharScale = defaultGlowCharScale;
-  // 字体柔边抗锯齿（默认关闭 = 保持历史锐利字形）
+  // 字体柔边抗锯齿（默认关闭）
   bool _softEdgeAntiAlias = defaultSoftEdgeAntiAlias;
   bool _useFlowingBackground = false;
-  bool _useDuetLayout = false;
+  FlowingBackgroundStyle _flowingBackgroundStyle =
+      FlowingBackgroundStyle.classic;
+  double _pearMeshBlurScale = kPearMeshDefaultBlurScale;
+  bool _useDuetLayout = true;
   // 歌词整体水平位置默认置左（与改造前的 defaultAlign 行为一致）。
   LyricPosition _lyricPosition = LyricPosition.left;
-  // 平衡行换行默认关闭：保持歌词布局的原始自动换行行为。
-  bool _lineBalance = false;
+  // 平衡行换行默认开启。
+  bool _lineBalance = true;
+  // 中英文自动间距（P2-3，默认开启：纯排版修正，不改断行策略）
+  bool _autoSpace = defaultAutoSpace;
   bool _showTranslation = true;
+  // 注音（Ruby / 振假名）总开关，默认开启 = 引入本开关前的行为。
+  bool _showRuby = defaultShowRuby;
   LyricDisplayMode _displayMode = LyricDisplayMode.translation;
   LyricFontSource _fontSource = LyricFontSource.system;
   String? _customFontPath;
   ui.Color? _customTextColor;
   // 歌词省电模式默认关闭。
   bool _ecoMode = false;
-  // 动态字体颜色默认关闭，仅 AM 播放器可用。
-  bool _useDynamicLyricColor = false;
+  // 动态字体颜色默认开启，仅 AM 播放器可用。
+  bool _useDynamicLyricColor = true;
   // 动态颜色混色比例（默认 0.15 = 历史行为：85% 白 + 15% 封面提取色）
   double _dynamicColorMixRatio = defaultDynamicColorMixRatioForCurrentPlatform;
-  // 当前行以上的行是否跟随当前行已播颜色（默认关闭）
+  // 当前行以上的行是否跟随当前行已播颜色（默认开启）
   bool _useAboveLinesPlayedColor = defaultUseAboveLinesPlayedColor;
   // 辉光触发阈值系数（默认 1.2）：触发阈值 = 歌词字长中位数 × 该系数
   double _glowThresholdFactor = defaultGlowThresholdFactorForCurrentPlatform;
@@ -751,6 +881,24 @@ class LyricPreferences extends ChangeNotifier {
   bool _staggerFromCurrentLine = defaultStaggerFromCurrentLine;
   // 字内渐变模型：默认 sweep（myune 扫光移植），classic 为本仓原有观感
   LyricFillMode _fillMode = LyricFillMode.sweep;
+  /// 「渐变赋色」过曝轨迹使用的取色混白比例（0~1）。
+  ///
+  /// 过曝曲线只出现在扫光过程中；此比例决定曲线里"取色"的浓度：
+  /// 100% = 完全原取色，50% = 取色与白各半，0% = 不取色（纯白光核）。
+  /// 默认 0.5（范围正中）：纯取色太鲜艳（用户 2026-11-20 反馈），
+  /// 先压到 75%，随后放开 0~100 并把默认落回中轴。仅「歌词动态颜色」
+  /// + 渐变赋色（wordGradient / backgroundBloom）时才由设置页展示滑块。
+  static const double minGradientFillRatio = 0.0;
+  static const double maxGradientFillRatio = 1.0;
+  static const double defaultGradientFillRatio = 0.5;
+
+  // 动态颜色赋色方式：默认 lineUniform（整行赋色，历史行为）；wordGradient =
+  // 字内渐变直接用封面原色（不混色）过渡到白（过曝感）；backgroundBloom =
+  // 背景增透：条带取当前行背后实拍背景色（提亮加饱和后供过曝曲线）。
+  // 仅 AM 播放页 + 「歌词动态颜色」开启时生效。
+  LyricFillStyle _fillStyle = LyricFillStyle.lineUniform;
+  // 「渐变赋色」过曝轨迹的取色混白比例（默认 0.5，范围正中）
+  double _gradientFillRatio = defaultGradientFillRatio;
   // 屏蔽歌词作者信息（默认关闭，对齐 EchoMusic lyricFilterEnabled）：
   // 开启后显示面剔除作词/作曲/编曲等制作名单与版权声明行，只留纯歌词。
   bool _hideLyricCredits = false;
@@ -764,14 +912,40 @@ class LyricPreferences extends ChangeNotifier {
   // 已播 / 未播歌词透明度（满 factor 时的目标 alpha，默认复刻历史观感）
   double _playedOpacity = defaultPlayedOpacityForCurrentPlatform;
   double _unplayedOpacity = defaultUnplayedOpacityForCurrentPlatform;
+  // 按行距渐隐（非当前行的附加透明度梯度）
+  bool _useLineDistanceOpacity = defaultUseLineDistanceOpacity;
+  double _lineDistanceOpacityStep = defaultLineDistanceOpacityStep;
+  double _lineDistanceOpacityFloor = defaultLineDistanceOpacityFloor;
+  // 副行亮度：默认跟随主行（= 历史行为：副行 = 主行 × 0.5）
+  bool _auxFollowsMain = defaultAuxFollowsMain;
+  double _auxPlayedOpacity = defaultAuxPlayedOpacity;
+  double _auxUnplayedOpacity = defaultAuxUnplayedOpacity;
   // 副行（翻译 / 罗马音）显示范围（默认仅当前行 = 引入本设置前的观感）
   LyricAuxScope _auxScope = LyricAuxScope.currentLine;
+  // 翻译副行动画（默认日历翻转 = 引入本设置前的观感）
+  LyricAuxAnim _auxAnim = LyricAuxAnim.flip;
   // 运行时加载成功后填充的 family（仅 custom 模式且加载成功时非 null）
   String? _loadedCustomFontFamily;
   bool _loaded = false;
 
   double get fontSize => _fontSize;
   double get lineSpacing => _lineSpacing;
+
+  /// 整体字号偏移（px，范围 [minTextSizeOffset]~[maxTextSizeOffset]，默认 0）。
+  double get textSizeOffset => _textSizeOffset;
+
+  /// 副行字号的整体缩放比（P2-8）。
+  ///
+  /// 对应 LyricKt `scaleTextSize` 的 `(baseMain + offset) / baseMain`：
+  /// offset 为 0 时返回 1.0（调用方可用它做零开销早退），负数缩小、正数放大。
+  /// 下限 [minTextSizeScale]，避免副行跌破可读下限。
+  ///
+  /// 只作用于**歌词副行**；间奏点等独立元素不在此链路内。
+  double get textSizeScale {
+    if (_textSizeOffset == 0 || _fontSize <= 0) return 1.0;
+    final double scale = (_fontSize + _textSizeOffset) / _fontSize;
+    return scale < minTextSizeScale ? minTextSizeScale : scale;
+  }
 
   /// 歌词字重（FontWeight.value 数值，范围 [minFontWeight]~[maxFontWeight]）。
   int get fontWeightValue => _fontWeight;
@@ -801,7 +975,7 @@ class LyricPreferences extends ChangeNotifier {
 
   /// 「提前换行」：当前行逐字完成后预先把布局/滚动换到下一行，
   /// 但冻结清晰层与缩放，等真实音频边界（字内渐变开始）才激活。
-  /// 默认关闭；仅 KRC 逐字行生效，LRC 保持原行为。
+  /// 默认开启；仅 KRC 逐字行生效，LRC 保持原行为。
   bool get earlyLineSwitch => _earlyLineSwitch;
 
   /// 当前行入场时旧模糊图的褪去时长（ms）。
@@ -819,7 +993,7 @@ class LyricPreferences extends ChangeNotifier {
   /// 只影响亮度、不改剖面半径，保证"贴笔画"的光形不随强度变形。
   double get glowIntensity => _glowIntensity;
 
-  /// 辉光字符缩放开关（默认 true = 历史行为）。
+  /// 辉光字符缩放开关（默认 false）。
   ///
   /// 只控制强调字凸起时的**放大**（`EmphasizeState.scale`）与**水平外扩**
   /// （`EmphasizeState.offsetXEm`）。关闭后字符尺寸与横向位置不变，
@@ -833,6 +1007,21 @@ class LyricPreferences extends ChangeNotifier {
   /// `MaskFilter.blur` 柔化，观感更柔滑；关闭时绘制路径与改造前逐像素一致。
   bool get softEdgeAntiAlias => _softEdgeAntiAlias;
   bool get useFlowingBackground => _useFlowingBackground;
+
+  /// 动态流光背景样式（默认 [FlowingBackgroundStyle.classic]）。
+  FlowingBackgroundStyle get flowingBackgroundStyle => _flowingBackgroundStyle;
+
+  /// 梨形网格背景模糊强度倍率（默认 [kPearMeshDefaultBlurScale]，范围
+  /// [kPearMeshMinBlurScale] ~ [kPearMeshMaxBlurScale]）。
+  double get pearMeshBlurScale => _pearMeshBlurScale;
+
+  /// 模糊倍率合法值：非有限/越界输入钳位或回退默认值。
+  static double clampPearMeshBlurScale(double value) {
+    if (!value.isFinite) return kPearMeshDefaultBlurScale;
+    return value
+        .clamp(kPearMeshMinBlurScale, kPearMeshMaxBlurScale)
+        .toDouble();
+  }
   bool get useDuetLayout => _useDuetLayout;
 
   /// 歌词整体水平位置（默认 [LyricPosition.left]）。
@@ -840,16 +1029,30 @@ class LyricPreferences extends ChangeNotifier {
   /// 仅在 [useDuetLayout] 关闭时生效；对唱开启时逐行对齐优先。
   LyricPosition get lyricPosition => _lyricPosition;
 
-  /// 平衡行换行是否开启（默认关闭）。
+  /// 平衡行换行是否开启（默认开启）。
   ///
   /// 开启后长歌词行的断点由 `LyricWrapPlanner` 用 DP 求「各行宽度最均匀」的方案；
   /// 关闭则退回旧的「累加宽度超可用宽即换行」贪心（行为与改造前逐字一致）。
   bool get lineBalance => _lineBalance;
+
+  /// 中英文自动间距是否开启（P2-3，默认开启）。
+  ///
+  /// 开启后在 CJK 与拉丁/数字之间插入全角空格（视觉压缩到 0.125em），
+  /// 让「我 love 你」这类混排行有 Apple Music 式的呼吸感。
+  /// 只在行文本生成层生效，测宽与绘制同源，**不改变源歌词文本**。
+  bool get autoSpace => _autoSpace;
   bool get showTranslation => _showTranslation;
+
+  /// 注音（Ruby / 振假名）总开关。关闭后注音带高度为 0、不绘制注音，
+  /// 行距同步收紧；正文逐像素不变。
+  bool get showRuby => _showRuby;
   LyricDisplayMode get displayMode => _displayMode;
 
   /// 副行（翻译 / 罗马音）显示范围，AM 与 MD3 两张播放页共用。
   LyricAuxScope get auxScope => _auxScope;
+
+  /// 翻译副行出入场动画模式（默认日历翻转，可切逐字罗马同款）。
+  LyricAuxAnim get auxAnim => _auxAnim;
   LyricFontSource get fontSource => _fontSource;
   String? get customFontPath => _customFontPath;
   ui.Color? get customTextColor => _customTextColor;
@@ -857,7 +1060,7 @@ class LyricPreferences extends ChangeNotifier {
   /// 歌词省电模式是否开启（默认关闭）。
   bool get ecoMode => _ecoMode;
 
-  /// 歌词动态字体颜色是否开启（默认关闭，仅 AM 播放器生效）。
+  /// 歌词动态字体颜色是否开启（默认开启，仅 AM 播放器生效）。
   bool get useDynamicLyricColor => _useDynamicLyricColor;
 
   /// 动态颜色混色比例（范围 [minDynamicColorMixRatio]~[maxDynamicColorMixRatio]）。
@@ -866,7 +1069,7 @@ class LyricPreferences extends ChangeNotifier {
   /// （保留色相与饱和度）保证深色背景可读。默认 0.15 = 历史观感。
   double get dynamicColorMixRatio => _dynamicColorMixRatio;
 
-  /// 当前行以上的行是否使用与当前行已播字相同的颜色（默认关闭）。
+  /// 当前行以上的行是否使用与当前行已播字相同的颜色（默认开启）。
   ///
   /// 开启后「已播行」不再用主题默认歌词色，而是复用当前行的高亮色
   /// （含高斯模糊层）；颜色来源仍由 [useDynamicLyricColor] /
@@ -928,6 +1131,24 @@ class LyricPreferences extends ChangeNotifier {
   bool get staggerFromCurrentLine => _staggerFromCurrentLine;
   LyricFillMode get fillMode => _fillMode;
 
+  /// 动态颜色赋色方式（默认 [LyricFillStyle.lineUniform]）。
+  ///
+  /// 仅在「歌词动态颜色」开启且为 AM 播放页时由设置页展示下拉；
+  /// [LyricFillStyle.wordGradient] 时当前行字内渐变直接用**未经混色的
+  /// 封面取色**过渡到纯白（不随混色比例改变）；
+  /// [LyricFillStyle.backgroundBloom]（背景增透）时条带取色源改为当前行
+  /// 背后的实拍背景色（提亮加饱和后供过曝曲线），见
+  /// `lib/widgets/apple_lyrics/utils/lyric_bg_bloom.dart`。
+  LyricFillStyle get fillStyle => _fillStyle;
+
+  /// 「渐变赋色」过曝轨迹的取色混白比例（范围 [minGradientFillRatio]~
+  /// [maxGradientFillRatio]，默认 0.5）。
+  ///
+  /// 过曝曲线（扫光带内封色→白）里"取色"的浓度：100% = 完全原取色，
+  /// 50% = 取色与白各半，0% = 不取色（过曝光斑纯白）。未播区不受它影响
+  /// ——那里保持原有混色。
+  double get gradientFillRatio => _gradientFillRatio;
+
   /// 屏蔽歌词作者信息是否开启（默认关闭）。
   ///
   /// 开启后各歌词显示面（播放页 / 桌面悬浮窗 / 锁屏 / 车机）按
@@ -957,26 +1178,61 @@ class LyricPreferences extends ChangeNotifier {
   /// [unplayedOpacity] 推导，保留随行缩放的 factor 联动。
   double get playedOpacity => _playedOpacity;
 
+  /// 副行是否**跟随主行亮度**（默认 true = 历史行为，副行 = 主行 × 0.5）。
+  ///
+  /// 关闭后改用 [auxPlayedOpacity] / [auxUnplayedOpacity] 的绝对值，
+  /// 于是翻译、罗马音、注音这三类副行都能单独调节明暗。
+  bool get auxFollowsMain => _auxFollowsMain;
+
+  /// 副行已播亮度（仅 [auxFollowsMain] 为 false 时生效，范围
+  /// [minAuxPlayedOpacity]~[maxAuxPlayedOpacity]）。
+  double get auxPlayedOpacity => _auxPlayedOpacity;
+
+  /// 副行未播亮度（仅 [auxFollowsMain] 为 false 时生效，范围
+  /// [minAuxUnplayedOpacity]~[maxAuxUnplayedOpacity]）。
+  double get auxUnplayedOpacity => _auxUnplayedOpacity;
+
+  /// 副行实际使用的已播 / 未播 alpha（渲染侧唯一入口）。
+  ///
+  /// - 跟随主行 → 主行档位 × [auxOpacityScale]（历史行为）；
+  /// - 不跟随 → 直接用副行自己的绝对值。
+  double get effectiveAuxPlayedAlpha =>
+      _auxFollowsMain ? playedOpacity * auxOpacityScale : _auxPlayedOpacity;
+
+  double get effectiveAuxUnplayedAlpha =>
+      _auxFollowsMain ? unplayedOpacity * auxOpacityScale : _auxUnplayedOpacity;
+
   /// 未播歌词透明度（满 factor 时的暗态 alpha，范围
   /// [minUnplayedOpacity]~[maxUnplayedOpacity]）。
   ///
   /// 作用于当前行未唱的字（GRADIENT 暗态）与非当前行整行（SOLID）。
   double get unplayedOpacity => _unplayedOpacity;
 
+  /// 是否启用按行距渐隐（默认开启）。
+  bool get useLineDistanceOpacity => _useLineDistanceOpacity;
+
+  /// 距离衰减系数（每远一行乘一次，范围
+  /// [minLineDistanceOpacityStep]~[maxLineDistanceOpacityStep]）。
+  double get lineDistanceOpacityStep => _lineDistanceOpacityStep;
+
+  /// 远端透明度下限（范围
+  /// [minLineDistanceOpacityFloor]~[maxLineDistanceOpacityFloor]）。
+  double get lineDistanceOpacityFloor => _lineDistanceOpacityFloor;
+
   /// 自定义字体（[LyricFontSource.custom]）是否加载成功。
   ///
   /// 面板提示「已应用自定义字体 / 字体加载失败」必须用它：
-  /// [effectiveFontFamily] 在 Windows 的 system 档也非 null（内置思源黑体），
+  /// [effectiveFontFamily] 在 Windows 的 system 档也非 null（内置 MD3MusicSans 字体），
   /// 用它判断会把「回落到默认字体」误报成「自定义字体已生效」。
   bool get customFontLoaded => _loadedCustomFontFamily != null;
 
   /// 当前生效的 fontFamily（传给 TextPainter 的 TextStyle）：
-  /// - [LyricFontSource.system]：Windows 返回内置思源黑体（与全局 UI 同族，
+  /// - [LyricFontSource.system]：Windows 返回内置 MD3MusicSans 字体（与全局 UI 同族，
   ///   否则「还原所有设置」后歌词会掉到引擎兜底字形）；其他平台返回 null，
   ///   让 Flutter 走系统字体链
   /// - [LyricFontSource.bundled]：已废弃（内置 SimHei 已移除），等同 system
   /// - [LyricFontSource.custom]：返回 [_loadedCustomFontFamily]，
-  ///   加载失败时降级为对应平台默认字体（Windows = 内置思源黑体）
+  ///   加载失败时降级为对应平台默认字体（Windows = 内置 MD3MusicSans 字体）
   String? get effectiveFontFamily {
     switch (_fontSource) {
       case LyricFontSource.system:
@@ -1012,16 +1268,19 @@ class LyricPreferences extends ChangeNotifier {
                 defaultLineSpacingForCurrentPlatform)
             .clamp(minLineSpacingForCurrentPlatform,
                 maxLineSpacingForCurrentPlatform);
+    _textSizeOffset =
+        (prefs.getDouble(_keyTextSizeOffset) ?? defaultTextSizeOffset)
+            .clamp(minTextSizeOffset, maxTextSizeOffset);
     _fontWeight =
         (prefs.getInt(_keyFontWeight) ?? defaultFontWeightForCurrentPlatform)
             .clamp(minFontWeightForCurrentPlatform,
                 maxFontWeightForCurrentPlatform);
-    _useGaussianBlur = prefs.getBool(_keyUseGaussianBlur) ?? false;
+    _useGaussianBlur = prefs.getBool(_keyUseGaussianBlur) ?? true;
     _blurLevelCrossfade = prefs.getBool(_keyBlurLevelCrossfade) ?? false;
     _blurLevelFadeMs = (prefs.getDouble(_keyBlurLevelFadeMs) ??
             defaultBlurLevelFadeMs)
         .clamp(minBlurLevelFadeMs, maxBlurLevelFadeMs);
-    _earlyLineSwitch = prefs.getBool(_keyEarlyLineSwitch) ?? false;
+    _earlyLineSwitch = prefs.getBool(_keyEarlyLineSwitch) ?? true;
     _entryBlurFadeMs = (prefs.getDouble(_keyEntryBlurFadeMs) ??
             defaultEntryBlurFadeMs)
         .clamp(minEntryBlurFadeMs, maxEntryBlurFadeMs);
@@ -1030,7 +1289,7 @@ class LyricPreferences extends ChangeNotifier {
                 defaultBlurIntensityForCurrentPlatform)
             .clamp(minBlurIntensityForCurrentPlatform,
                 maxBlurIntensityForCurrentPlatform);
-    _useGlowEffect = prefs.getBool(_keyUseGlowEffect) ?? false;
+    _useGlowEffect = prefs.getBool(_keyUseGlowEffect) ?? true;
     _glowIntensity =
         (prefs.getDouble(_keyGlowIntensity) ??
                 defaultGlowIntensityForCurrentPlatform)
@@ -1041,19 +1300,26 @@ class LyricPreferences extends ChangeNotifier {
     _softEdgeAntiAlias = prefs.getBool(_keySoftEdgeAntiAlias) ??
         defaultSoftEdgeAntiAlias;
     _useFlowingBackground = prefs.getBool(_keyUseFlowingBackground) ?? false;
-    _useDuetLayout = prefs.getBool(_keyUseDuetLayout) ?? false;
+    _flowingBackgroundStyle = flowingBackgroundStyleFromName(
+        prefs.getString(_keyFlowingBackgroundStyle));
+    _pearMeshBlurScale = clampPearMeshBlurScale(
+        prefs.getDouble(_keyPearMeshBlurScale) ?? kPearMeshDefaultBlurScale);
+    _useDuetLayout = prefs.getBool(_keyUseDuetLayout) ?? true;
     _lyricPosition =
         lyricPositionFromName(prefs.getString(_keyLyricPosition));
-    _lineBalance = prefs.getBool(_keyLineBalance) ?? false;
+    _lineBalance = prefs.getBool(_keyLineBalance) ?? true;
+    _autoSpace = prefs.getBool(_keyAutoSpace) ?? defaultAutoSpace;
     _showTranslation = prefs.getBool(_keyShowTranslation) ?? true;
+    _showRuby = prefs.getBool(_keyShowRuby) ?? defaultShowRuby;
     _displayMode = _displayModeFromName(prefs.getString(_keyDisplayMode));
     _auxScope = auxScopeFromName(prefs.getString(_keyAuxScope));
+    _auxAnim = auxAnimFromName(prefs.getString(_keyAuxAnim));
     _fontSource = _fontSourceFromName(prefs.getString(_keyFontSource));
     _customFontPath = prefs.getString(_keyCustomFontPath);
     final colorValue = prefs.getInt(_keyCustomTextColor);
     _customTextColor = colorValue == null ? null : ui.Color(colorValue);
     _ecoMode = prefs.getBool(_keyEcoMode) ?? _defaultEcoMode();
-    _useDynamicLyricColor = prefs.getBool(_keyUseDynamicLyricColor) ?? false;
+    _useDynamicLyricColor = prefs.getBool(_keyUseDynamicLyricColor) ?? true;
     _dynamicColorMixRatio =
         (prefs.getDouble(_keyDynamicColorMixRatio) ??
                 defaultDynamicColorMixRatioForCurrentPlatform)
@@ -1110,6 +1376,11 @@ class LyricPreferences extends ChangeNotifier {
         prefs.getBool(_keyStaggerFromCurrentLine) ??
             defaultStaggerFromCurrentLine;
     _fillMode = _fillModeFromName(prefs.getString(_keyFillMode));
+    _fillStyle = _fillStyleFromName(prefs.getString(_keyFillStyle));
+    _gradientFillRatio =
+        (prefs.getDouble(_keyGradientFillRatio) ??
+                defaultGradientFillRatio)
+            .clamp(minGradientFillRatio, maxGradientFillRatio);
     _hideLyricCredits = prefs.getBool(_keyHideLyricCredits) ?? false;
     _creditPattern = prefs.getString(_keyCreditPattern) ?? '';
     _interludeDotsStartX =
@@ -1137,6 +1408,25 @@ class LyricPreferences extends ChangeNotifier {
                 defaultUnplayedOpacityForCurrentPlatform)
             .clamp(minUnplayedOpacityForCurrentPlatform,
                 maxUnplayedOpacityForCurrentPlatform);
+    _useLineDistanceOpacity =
+        prefs.getBool(_keyLineDistanceOpacity) ??
+            defaultUseLineDistanceOpacity;
+    _lineDistanceOpacityStep =
+        (prefs.getDouble(_keyLineDistanceOpacityStep) ??
+                defaultLineDistanceOpacityStep)
+            .clamp(minLineDistanceOpacityStep, maxLineDistanceOpacityStep);
+    _lineDistanceOpacityFloor =
+        (prefs.getDouble(_keyLineDistanceOpacityFloor) ??
+                defaultLineDistanceOpacityFloor)
+            .clamp(minLineDistanceOpacityFloor, maxLineDistanceOpacityFloor);
+    // 副行亮度（默认跟随主行；关闭后才用绝对值）
+    _auxFollowsMain = prefs.getBool(_keyAuxFollowsMain) ?? defaultAuxFollowsMain;
+    _auxPlayedOpacity = (prefs.getDouble(_keyAuxPlayedOpacity) ??
+            defaultAuxPlayedOpacity)
+        .clamp(minAuxPlayedOpacity, maxAuxPlayedOpacity);
+    _auxUnplayedOpacity = (prefs.getDouble(_keyAuxUnplayedOpacity) ??
+            defaultAuxUnplayedOpacity)
+        .clamp(minAuxUnplayedOpacity, maxAuxUnplayedOpacity);
     _loaded = true;
     notifyListeners();
     // 若已配置自定义字体，立即尝试加载（Fire-and-forget，加载完成后会 notifyListeners）
@@ -1174,6 +1464,18 @@ class LyricPreferences extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyFontSize, _fontSize);
+  }
+
+  /// 设置整体字号偏移并持久化（P2-8）。
+  ///
+  /// 只影响派生字号（副行 / 间奏点 / 背景行），主行字号仍由 [setFontSize] 控制。
+  Future<void> setTextSizeOffset(double offset) async {
+    final clamped = offset.clamp(minTextSizeOffset, maxTextSizeOffset);
+    if (clamped == _textSizeOffset) return;
+    _textSizeOffset = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_keyTextSizeOffset, _textSizeOffset);
   }
 
   /// 设置行间距系数并持久化。
@@ -1304,6 +1606,26 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.setBool(_keyUseFlowingBackground, enabled);
   }
 
+  /// 设置动态流光背景样式并持久化（默认 [FlowingBackgroundStyle.classic]）。
+  Future<void> setFlowingBackgroundStyle(FlowingBackgroundStyle style) async {
+    if (_flowingBackgroundStyle == style) return;
+    _flowingBackgroundStyle = style;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        _keyFlowingBackgroundStyle, flowingBackgroundStyleToName(style));
+  }
+
+  /// 设置梨形网格背景模糊强度倍率并持久化（越界/NaN 钳位或回退默认值）。
+  Future<void> setPearMeshBlurScale(double scale) async {
+    final clamped = clampPearMeshBlurScale(scale);
+    if (_pearMeshBlurScale == clamped) return;
+    _pearMeshBlurScale = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_keyPearMeshBlurScale, clamped);
+  }
+
   /// 设置男女对唱歌词优化开关并持久化。
   Future<void> setUseDuetLayout(bool enabled) async {
     if (_useDuetLayout == enabled) return;
@@ -1329,6 +1651,15 @@ class LyricPreferences extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyLineBalance, enabled);
+  }
+
+  /// 设置中英文自动间距开关并持久化（P2-3）。
+  Future<void> setAutoSpace(bool enabled) async {
+    if (_autoSpace == enabled) return;
+    _autoSpace = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyAutoSpace, enabled);
   }
 
   /// 设置歌词省电模式开关并持久化。
@@ -1523,6 +1854,69 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.setDouble(_keyUnplayedOpacity, _unplayedOpacity);
   }
 
+  /// 设置是否启用按行距渐隐并持久化。
+  Future<void> setUseLineDistanceOpacity(bool value) async {
+    if (_useLineDistanceOpacity == value) return;
+    _useLineDistanceOpacity = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyLineDistanceOpacity, value);
+  }
+
+  /// 设置距离衰减系数并持久化。
+  Future<void> setLineDistanceOpacityStep(double value) async {
+    final clamped =
+        value.clamp(minLineDistanceOpacityStep, maxLineDistanceOpacityStep);
+    if (clamped == _lineDistanceOpacityStep) return;
+    _lineDistanceOpacityStep = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_keyLineDistanceOpacityStep, _lineDistanceOpacityStep);
+  }
+
+  /// 设置远端透明度下限并持久化。
+  Future<void> setLineDistanceOpacityFloor(double value) async {
+    final clamped =
+        value.clamp(minLineDistanceOpacityFloor, maxLineDistanceOpacityFloor);
+    if (clamped == _lineDistanceOpacityFloor) return;
+    _lineDistanceOpacityFloor = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(
+        _keyLineDistanceOpacityFloor, _lineDistanceOpacityFloor);
+  }
+
+  /// 设置副行是否跟随主行亮度并持久化。
+  Future<void> setAuxFollowsMain(bool value) async {
+    if (_auxFollowsMain == value) return;
+    _auxFollowsMain = value;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyAuxFollowsMain, value);
+  }
+
+  /// 设置副行已播亮度并持久化。
+  Future<void> setAuxPlayedOpacity(double value) async {
+    final clamped =
+        value.clamp(minAuxPlayedOpacity, maxAuxPlayedOpacity);
+    if (clamped == _auxPlayedOpacity) return;
+    _auxPlayedOpacity = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_keyAuxPlayedOpacity, _auxPlayedOpacity);
+  }
+
+  /// 设置副行未播亮度并持久化。
+  Future<void> setAuxUnplayedOpacity(double value) async {
+    final clamped =
+        value.clamp(minAuxUnplayedOpacity, maxAuxUnplayedOpacity);
+    if (clamped == _auxUnplayedOpacity) return;
+    _auxUnplayedOpacity = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_keyAuxUnplayedOpacity, _auxUnplayedOpacity);
+  }
+
   /// 设置级联错峰起点（从当前行开始）并持久化。
   Future<void> setStaggerFromCurrentLine(bool enabled) async {
     if (_staggerFromCurrentLine == enabled) return;
@@ -1544,6 +1938,35 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.setString(_keyFillMode, mode.name);
   }
 
+  /// 设置动态颜色赋色方式（整行赋色 / 渐变赋色）并持久化。
+  ///
+  /// 同值早退（不重复落盘 / 通知）；切换后由 AppleLyricsView 的
+  /// LyricPreferences 监听触发重绘，下一帧即生效。
+  Future<void> setFillStyle(LyricFillStyle style) async {
+    if (_fillStyle == style) return;
+    _fillStyle = style;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyFillStyle, style.name);
+  }
+
+  /// 设置「渐变赋色」的取色混白比例并持久化。
+  ///
+  /// 范围 [minGradientFillRatio]~[maxGradientFillRatio]（0~1），同值早退；
+  /// 比例变化由已订阅 LyricPreferences 的歌词视图下一帧生效。
+  Future<void> setGradientFillRatio(double ratio) async {
+    final clamped =
+        ratio.clamp(minGradientFillRatio, maxGradientFillRatio);
+    if (clamped == _gradientFillRatio) return;
+    _gradientFillRatio = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(
+      _keyGradientFillRatio,
+      _gradientFillRatio,
+    );
+  }
+
   /// 设置歌词翻译副行显示开关并持久化。
   Future<void> setShowTranslation(bool enabled) async {
     if (_showTranslation == enabled) return;
@@ -1553,6 +1976,19 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.setBool(_keyShowTranslation, enabled);
   }
 
+  /// 设置注音（Ruby / 振假名）总开关并持久化。
+  ///
+  /// 与 [setShowTranslation] 同款：只落值 + 通知，渲染侧由
+  /// `LyricRubyLayout` 的唯一闸口消费。关闭后注音带高度归零、行高随之收紧，
+  /// 视图侧会重算行高并作废模糊图（见 `_onPreferencesChanged`）。
+  Future<void> setShowRuby(bool enabled) async {
+    if (_showRuby == enabled) return;
+    _showRuby = enabled;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyShowRuby, enabled);
+  }
+
   /// 设置辅助行显示模式（翻译/罗马音）并持久化。
   Future<void> setDisplayMode(LyricDisplayMode mode) async {
     if (_displayMode == mode) return;
@@ -1560,6 +1996,38 @@ class LyricPreferences extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyDisplayMode, mode.name);
+  }
+
+  /// 按当前歌曲的副行数据能力解析「应当显示哪一种」。口径与播放页按钮一致：
+  ///
+  /// - 翻译、罗马音都有 → 翻译（默认）
+  /// - 只有罗马音（粤语/纯音译歌常见）→ 罗马音
+  /// - 只有翻译，或两者都没有 → 翻译
+  LyricDisplayMode resolveDisplayMode({
+    required bool hasTranslation,
+    required bool hasRoma,
+  }) {
+    if (hasTranslation) return LyricDisplayMode.translation;
+    if (hasRoma) return LyricDisplayMode.roma;
+    return LyricDisplayMode.translation;
+  }
+
+  /// 切歌/歌词加载完成后，按当前歌曲能力自动校正 [displayMode]。
+  ///
+  /// 只校正「显示哪一种」，**不动** [showTranslation] 开关态：模式始终对齐
+  /// 这首歌实际有的副行数据——只有音译就保持音译，两者都有才用默认翻译。
+  /// 开关关着也不强行改成翻译，否则音译-only 的歌关闭后图标会指向不存在的
+  /// 翻译；用户之后打开开关时直接按这个已校正的模式显示。
+  Future<void> syncDisplayModeToCapability({
+    required bool hasTranslation,
+    required bool hasRoma,
+  }) async {
+    final target = resolveDisplayMode(
+      hasTranslation: hasTranslation,
+      hasRoma: hasRoma,
+    );
+    if (_displayMode == target) return;
+    await setDisplayMode(target);
   }
 
   /// 设置副行显示范围并持久化。
@@ -1572,6 +2040,17 @@ class LyricPreferences extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyAuxScope, scope.name);
+  }
+
+  /// 设置翻译副行动画模式并持久化。
+  ///
+  /// 只落值 + 通知；AM 视图监听后按模式重算副行过渡时长，并注入渲染器。
+  Future<void> setAuxAnim(LyricAuxAnim anim) async {
+    if (_auxAnim == anim) return;
+    _auxAnim = anim;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyAuxAnim, anim.name);
   }
 
   /// 设置「屏蔽歌词作者信息」开关并持久化。
@@ -1817,13 +2296,15 @@ class LyricPreferences extends ChangeNotifier {
   /// 设置自定义字体文件路径并立即尝试加载注册。
   /// 传 null 清除路径并卸载已加载的字体（实际效果降级到 system）。
   Future<void> setCustomFontPath(String? path) async {
-    if (_customFontPath == path) return;
+    final pathChanged = _customFontPath != path;
     _customFontPath = path;
     final prefs = await SharedPreferences.getInstance();
     if (path != null) {
       await prefs.setString(_keyCustomFontPath, path);
+      // 路径相同也必须重新加载：Android 端同功能字体落盘文件名固定，
+      // 换字体时旧路径内容已被覆盖。
       await _tryLoadCustomFont();
-    } else {
+    } else if (pathChanged) {
       await prefs.remove(_keyCustomFontPath);
       _loadedCustomFontFamily = null;
       notifyListeners();
@@ -1897,6 +2378,19 @@ class LyricPreferences extends ChangeNotifier {
     return name == 'classic' ? LyricFillMode.classic : LyricFillMode.sweep;
   }
 
+  /// 仅精确串命中：'wordGradient' / 'backgroundBloom'；
+  /// 其余（含 null / 未知值）→ lineUniform（默认）。
+  static LyricFillStyle _fillStyleFromName(String? name) {
+    switch (name) {
+      case 'wordGradient':
+        return LyricFillStyle.wordGradient;
+      case 'backgroundBloom':
+        return LyricFillStyle.backgroundBloom;
+      default:
+        return LyricFillStyle.lineUniform;
+    }
+  }
+
   /// 仅 'adaptive' → [GlowThresholdMode.adaptive]，其余（含 null / 未知值）→ fixed（默认）。
   static GlowThresholdMode _glowThresholdModeFromName(String? name) {
     return name == 'adaptive'
@@ -1907,27 +2401,31 @@ class LyricPreferences extends ChangeNotifier {
   /// 重置为默认值（按设备类型：手机 / Pad 差异化默认）。
   Future<void> reset() async {
     _fontSize = defaultFontSizeForCurrentPlatform;
+    _textSizeOffset = defaultTextSizeOffset;
     _lineSpacing = defaultLineSpacingForCurrentPlatform;
     _fontWeight = defaultFontWeightForCurrentPlatform;
-    _useGaussianBlur = false;
+    _useGaussianBlur = true;
     _blurIntensity = defaultBlurIntensity;
     _blurLevelCrossfade = false;
     _blurLevelFadeMs = defaultBlurLevelFadeMs;
-    _earlyLineSwitch = false;
+    _earlyLineSwitch = true;
     _entryBlurFadeMs = defaultEntryBlurFadeMs;
-    _useGlowEffect = false;
+    _useGlowEffect = true;
     _useFlowingBackground = false;
-    _useDuetLayout = false;
+    _flowingBackgroundStyle = FlowingBackgroundStyle.classic;
+    _pearMeshBlurScale = kPearMeshDefaultBlurScale;
+    _useDuetLayout = true;
     _lyricPosition = LyricPosition.left;
-    _lineBalance = false;
+    _lineBalance = true;
     _showTranslation = true;
+    _showRuby = defaultShowRuby;
     _displayMode = LyricDisplayMode.translation;
     _fontSource = LyricFontSource.system;
     _customFontPath = null;
     _customTextColor = null;
     _loadedCustomFontFamily = null;
     _ecoMode = false;
-    _useDynamicLyricColor = false;
+    _useDynamicLyricColor = true;
     _dynamicColorMixRatio = defaultDynamicColorMixRatioForCurrentPlatform;
     _useAboveLinesPlayedColor = defaultUseAboveLinesPlayedColor;
     _glowThresholdFactor = defaultGlowThresholdFactorForCurrentPlatform;
@@ -1945,6 +2443,8 @@ class LyricPreferences extends ChangeNotifier {
     _liftHeightPx = defaultLiftHeightPxForCurrentPlatform;
     _staggerFromCurrentLine = defaultStaggerFromCurrentLine;
     _fillMode = LyricFillMode.sweep;
+    _fillStyle = LyricFillStyle.lineUniform;
+    _gradientFillRatio = defaultGradientFillRatio;
     _hideLyricCredits = false;
     _creditPattern = '';
     _interludeDotsStartX = defaultInterludeDotsStartXForCurrentPlatform;
@@ -1952,10 +2452,18 @@ class LyricPreferences extends ChangeNotifier {
     _interludeDotSpacing = defaultInterludeDotSpacingForCurrentPlatform;
     _playedOpacity = defaultPlayedOpacityForCurrentPlatform;
     _unplayedOpacity = defaultUnplayedOpacityForCurrentPlatform;
+    _useLineDistanceOpacity = defaultUseLineDistanceOpacity;
+    _lineDistanceOpacityStep = defaultLineDistanceOpacityStep;
+    _lineDistanceOpacityFloor = defaultLineDistanceOpacityFloor;
+    _auxFollowsMain = defaultAuxFollowsMain;
+    _auxPlayedOpacity = defaultAuxPlayedOpacity;
+    _auxUnplayedOpacity = defaultAuxUnplayedOpacity;
     _auxScope = LyricAuxScope.currentLine;
+    _auxAnim = LyricAuxAnim.flip;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyFontSize, _fontSize);
+    await prefs.setDouble(_keyTextSizeOffset, _textSizeOffset);
     await prefs.setDouble(_keyLineSpacing, _lineSpacing);
     await prefs.setInt(_keyFontWeight, _fontWeight);
     await prefs.setBool(_keyUseGaussianBlur, _useGaussianBlur);
@@ -1965,10 +2473,13 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.remove(_keyEarlyLineSwitch);
     await prefs.setBool(_keyUseGlowEffect, _useGlowEffect);
     await prefs.setBool(_keyUseFlowingBackground, _useFlowingBackground);
+    await prefs.remove(_keyFlowingBackgroundStyle);
+    await prefs.remove(_keyPearMeshBlurScale);
     await prefs.setBool(_keyUseDuetLayout, _useDuetLayout);
     await prefs.remove(_keyLyricPosition);
     await prefs.setBool(_keyLineBalance, _lineBalance);
     await prefs.setBool(_keyShowTranslation, _showTranslation);
+    await prefs.setBool(_keyShowRuby, _showRuby);
     await prefs.setString(_keyDisplayMode, _displayMode.name);
     await prefs.remove(_keyEcoMode);
     await prefs.remove(_keyUseDynamicLyricColor);
@@ -1989,6 +2500,8 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.remove(_keyLiftHeightPx);
     await prefs.remove(_keyStaggerFromCurrentLine);
     await prefs.remove(_keyFillMode);
+    await prefs.remove(_keyFillStyle);
+    await prefs.remove(_keyGradientFillRatio);
     await prefs.remove(_keyHideLyricCredits);
     await prefs.remove(_keyCreditPattern);
     await prefs.remove(_keyInterludeDotsStartX);
@@ -1996,7 +2509,14 @@ class LyricPreferences extends ChangeNotifier {
     await prefs.remove(_keyInterludeDotSpacing);
     await prefs.remove(_keyPlayedOpacity);
     await prefs.remove(_keyUnplayedOpacity);
+    await prefs.remove(_keyLineDistanceOpacity);
+    await prefs.remove(_keyLineDistanceOpacityStep);
+    await prefs.remove(_keyLineDistanceOpacityFloor);
+    await prefs.remove(_keyAuxFollowsMain);
+    await prefs.remove(_keyAuxPlayedOpacity);
+    await prefs.remove(_keyAuxUnplayedOpacity);
     await prefs.remove(_keyAuxScope);
+    await prefs.remove(_keyAuxAnim);
     await prefs.remove(_keyFontSource);
     await prefs.remove(_keyCustomFontPath);
     await prefs.remove(_keyCustomTextColor);

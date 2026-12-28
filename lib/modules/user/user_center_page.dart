@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:dpad/dpad.dart';
 
 import '../../core/build_flags.dart';
+import '../../core/layout/glass_dock_raise.dart';
 import '../../core/layout/page_layout.dart';
 import '../../core/layout/adaptive_navigator.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_dialog.dart';
+import '../../widgets/glass/glass_sheet.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
 import 'package:provider/provider.dart';
 
@@ -19,10 +23,11 @@ import '../../providers/kugou_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
 import '../login/login_page.dart';
+import 'kugou_account_expired_dialog.dart';
 import '../settings/settings_page.dart';
 import 'cloud_music_page.dart';
 import 'listen_ranking_page.dart';
-import 'listen_wrapped_page.dart';
+import 'listening_rewind/listening_rewind_page.dart';
 import 'blacklist_page.dart';
 import 'login_devices_page.dart';
 import 'music_preference_page.dart';
@@ -146,23 +151,34 @@ class _UserCenterPageState extends State<UserCenterPage> {
     final tt = Theme.of(context).textTheme;
 
     return Scaffold(
+      extendBodyBehindAppBar: appBarFloats(context),
       appBar: ScrollAwareAppBar(
         title: '我的',
         // 有壁纸时顶栏完全透明（与发现页一致），无壁纸时恒不透明 surface
         opaque: true,
         tabId: 'user',
         scrollController: _scrollController,
+        // 本页**必须**恒显示遮罩：头像向上溢出用户卡片 18dp
+        // （`_kAvatarOverhangY`），停在顶部时那段头像顶边就在栏下 —— 遮罩不是
+        // 「没有内容可透」的纯色叠加，而是它压在状态栏图标上的衬底。跟着
+        // 滚动隐去会让头像直接顶进状态栏。
+        chrome: GlassAppBarChrome.always,
         actions: [
-          IconButton(
+          // a11y: 顶栏两个图标按钮原来都没有 tooltip —— 无障碍树里两个节点
+          // content-desc 全空，TalkBack 只会念「按钮」，盲人无法区分哪个是设置、
+          // 哪个是登录/退出（真机实测复现）。tooltip 是给它们起名的最低成本正路。
+          AppIconButton(
             icon: const Icon(Icons.settings),
+            tooltip: '设置',
             onPressed: () => Navigator.of(
               context,
             rootNavigator: true,
             ).push(MaterialPageRoute(builder: (_) => const SettingsPage())),
           ),
           Consumer<KugouProvider>(
-            builder: (context, kugou, _) => IconButton(
+            builder: (context, kugou, _) => AppIconButton(
               icon: Icon(kugou.isLoggedIn ? Icons.logout : Icons.login),
+              tooltip: kugou.isLoggedIn ? '退出登录' : '登录',
               onPressed: kugou.isLoggedIn
                   ? () => _confirmLogout(context, kugou)
                   : () => Navigator.of(context, rootNavigator: true).push(
@@ -187,15 +203,30 @@ class _UserCenterPageState extends State<UserCenterPage> {
               // 内容不满屏时也允许下拉触发刷新
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
+                // 液态玻璃：CustomScrollView 不自动消费 padding，先让出顶栏高度；
+                // 头部头像向上溢出卡片 18dp，再补这一段，头像才不压到标题栏。
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height:
+                        glassTopContentInset(context) +
+                        (appBarFloats(context) ? _kAvatarOverhangY : 0),
+                  ),
+                ),
                 _buildUserHeader(cs, tt, kugou),
                 const SliverToBoxAdapter(child: Gap(AppSpacing.lg)),
                 _buildActionGrid(cs),
                 const SliverToBoxAdapter(child: Gap(AppSpacing.lg)),
                 _buildVipCard(cs, tt, kugou),
-                // 80 之上叠加系统手势条（小横条）高度，避免末项被压住
+
+                // 登录设备管理 / 黑名单管理 / 听歌偏好只保留在「账号管理」
+                // 底部面板内（点用户卡片其余区域打开），主页不再重复展示。
+                // 80 之上叠加系统手势条（小横条）高度，避免末项被压住；
+                // 玻璃模式再叠加悬浮胶囊的 Dock 抬升量（胶囊顶随 Dock 升高）。
                 SliverToBoxAdapter(
                   child: SizedBox(
-                    height: 80 + MediaQuery.paddingOf(context).bottom,
+                    height: 80 +
+                        MediaQuery.paddingOf(context).bottom +
+                        floatingPlayerBottomAvoidance(context),
                   ),
                 ),
               ],
@@ -325,11 +356,14 @@ class _UserCenterPageState extends State<UserCenterPage> {
               color: cs.primaryContainer,
               clipBehavior: Clip.antiAlias,
               // 对角加大圆角：左上让位圆形头像，右下承接昵称块，四角不等而对角自洽
+              // 四角收敛到 AppRadius 刻度：原来 32/20/20/32 两个值都超出刻度
+              // （最大 28）。对角不对称的意图保留（左上让位头像、右下承接昵称），
+              // 改用 xl(28) / lg(16) 两档。
               borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(32),
-                topRight: Radius.circular(20),
-                bottomLeft: Radius.circular(20),
-                bottomRight: Radius.circular(32),
+                topLeft: Radius.circular(AppRadius.xl),
+                topRight: Radius.circular(AppRadius.lg),
+                bottomLeft: Radius.circular(AppRadius.lg),
+                bottomRight: Radius.circular(AppRadius.xl),
               ),
               child: Stack(
                 children: [
@@ -542,15 +576,15 @@ class _UserCenterPageState extends State<UserCenterPage> {
                 color: cs.onPrimaryContainer.withValues(alpha: 0.55),
               ),
             ),
-            const SizedBox(width: 3),
+            const Gap(AppSpacing.xs),
             Text(
               '$gradeNum',
-              style: tt.headlineMedium?.copyWith(
+              style: tt.titleLarge?.copyWith(
                 fontWeight: FontWeight.w800,
                 color: cs.onPrimaryContainer,
               ),
             ),
-            const SizedBox(width: 10),
+            const Gap(AppSpacing.md),
             Flexible(
               child: Text(
                 _formatGradeSeconds(sec),
@@ -616,24 +650,12 @@ class _UserCenterPageState extends State<UserCenterPage> {
   /// 登出确认（多账号感知：有其他账号时提示会自动切换）
   Future<void> _confirmLogout(BuildContext context, KugouProvider kugou) async {
     final hasOthers = kugou.savedAccounts.length > 1;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('退出当前账号'),
-        content: Text(
-          hasOthers ? '将退出当前账号，并自动切换到其他账号。确定？' : '确定要退出登录吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+      title: '退出当前账号',
+      content: hasOthers ? '将退出当前账号，并自动切换到其他账号。确定？' : '确定要退出登录吗？',
+      confirmText: '确定',
+      filled: false,
     );
     if (confirmed != true || !context.mounted) return;
     await kugou.logout();
@@ -644,7 +666,7 @@ class _UserCenterPageState extends State<UserCenterPage> {
 
   /// 打开「账号管理」底部面板：展示已保存账号、支持切换/删除/登录新账号
   void _showAccountManager(BuildContext context, KugouProvider kugou) {
-    showM3EModalBottomSheet<void>(
+    showGlassM3EModalSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
@@ -762,7 +784,8 @@ class _UserCenterPageState extends State<UserCenterPage> {
     }
 
     final tile = ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.xs),
+      // 与上方会员卡的 16dp 左缘对齐（原来 xs=4，比卡片更靠左，视觉上参差）
+      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
       leading: Icon(Icons.devices_other, color: cs.primary),
       title: Text(
         '登录设备管理',
@@ -772,7 +795,6 @@ class _UserCenterPageState extends State<UserCenterPage> {
         '查看并下线当前账号的登录设备',
         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
       ),
-      trailing: Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
       onTap: open,
     );
 
@@ -801,7 +823,8 @@ class _UserCenterPageState extends State<UserCenterPage> {
     }
 
     final tile = ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.xs),
+      // 与上方会员卡的 16dp 左缘对齐（原来 xs=4，比卡片更靠左，视觉上参差）
+      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
       leading: Icon(Icons.block_outlined, color: cs.primary),
       title: Text(
         '黑名单管理',
@@ -811,7 +834,6 @@ class _UserCenterPageState extends State<UserCenterPage> {
         '管理推荐中不想看到的歌曲和歌手',
         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
       ),
-      trailing: Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
       onTap: open,
     );
 
@@ -838,7 +860,8 @@ class _UserCenterPageState extends State<UserCenterPage> {
     }
 
     final tile = ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.xs),
+      // 与上方会员卡的 16dp 左缘对齐（原来 xs=4，比卡片更靠左，视觉上参差）
+      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
       leading: Icon(Icons.tune, color: cs.primary),
       title: Text(
         '听歌偏好',
@@ -848,7 +871,6 @@ class _UserCenterPageState extends State<UserCenterPage> {
         '设置性别、年龄、语言与风格，优化每日推荐',
         style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
       ),
-      trailing: Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
       onTap: open,
     );
 
@@ -876,7 +898,8 @@ class _UserCenterPageState extends State<UserCenterPage> {
         ? account.nickname!
         : '用户 ${account.userid}';
     return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.xs),
+      // 与上方会员卡的 16dp 左缘对齐（原来 xs=4，比卡片更靠左，视觉上参差）
+      contentPadding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
       leading: _accountAvatar(account, cs),
       title: Row(
         children: [
@@ -919,7 +942,7 @@ class _UserCenterPageState extends State<UserCenterPage> {
               padding: const EdgeInsets.only(right: AppSpacing.sm),
               child: Icon(Icons.check_circle, color: cs.primary, size: 20),
             ),
-          IconButton(
+          AppIconButton(
             tooltip: '删除账号',
             icon: const Icon(Icons.delete_outline),
             onPressed: () => _confirmRemoveAccount(context, account, kugou),
@@ -981,22 +1004,12 @@ class _UserCenterPageState extends State<UserCenterPage> {
     final sheetNavigator = Navigator.of(context);
     final sheetRoute = ModalRoute.of(context);
     try {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showGlassConfirmDialog(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('切换账号'),
-          content: Text('切换到「${account.nickname ?? account.userid}」？'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('切换'),
-            ),
-          ],
-        ),
+        title: '切换账号',
+        content: '切换到「${account.nickname ?? account.userid}」？',
+        confirmText: '切换',
+        filled: false,
       );
       if (confirmed != true || !context.mounted) return;
 
@@ -1042,47 +1055,14 @@ class _UserCenterPageState extends State<UserCenterPage> {
   }
 
   /// 账号登录态已过期：提示并引导重新登录 / 删除该账号。
+  /// 弹窗实现已抽到 [showExpiredAccountDialog]，后台定时检查也复用同一处。
   Future<void> _handleExpiredAccount(
     BuildContext context,
     KugouAccount account,
     KugouProvider kugou,
   ) async {
-    if (!context.mounted) return;
-    final navigator = Navigator.of(context, rootNavigator: true);
-    final action = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('登录已过期'),
-        content: Text(
-          '「${account.nickname ?? account.userid}」的登录状态已过期，'
-          '需重新登录后才能使用该账号。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'remove'),
-            child: const Text('删除该账号'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'relogin'),
-            child: const Text('重新登录'),
-          ),
-        ],
-      ),
-    );
-    if (!context.mounted) return;
-
-    switch (action) {
-      case 'relogin':
-        // 重新登录：登录成功后 setLoginCookies 会清除该账号的过期标记
-        await navigator.push(
-          MaterialPageRoute(builder: (_) => const LoginPage()),
-        );
-      case 'remove':
-        await kugou.removeAccount(account.userid);
-        if (!context.mounted) return;
-        context.read<FavoritesProvider>().loadFavorites();
-        showToast('已删除过期账号', long: true);
-    }
+    // 弹窗实现已抽到共享的 showExpiredAccountDialog（防重入，后台检查同源复用）。
+    return showExpiredAccountDialog(context, account, kugou);
   }
 
   /// 删除账号（确认 → 删除 → 若为当前账号则重载收藏 → 关闭面板）
@@ -1098,26 +1078,15 @@ class _UserCenterPageState extends State<UserCenterPage> {
     final sheetRoute = ModalRoute.of(context);
     try {
       final isCurrent = account.userid == kugou.userid;
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showGlassConfirmDialog(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('删除账号'),
-          content: Text(
-            isCurrent
-                ? '将删除当前账号并退出登录（若有其他账号会自动切换）。确定？'
-                : '确定删除该账号？其登录态将被清除。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('删除'),
-            ),
-          ],
-        ),
+        title: '删除账号',
+        content: isCurrent
+            ? '将删除当前账号并退出登录（若有其他账号会自动切换）。确定？'
+            : '确定删除该账号？其登录态将被清除。',
+        confirmText: '删除',
+        destructive: true,
+        filled: false,
       );
       if (confirmed != true || !context.mounted) return;
 
@@ -1152,14 +1121,12 @@ class _UserCenterPageState extends State<UserCenterPage> {
           color: cs.surfaceContainer,
         ),
         clipBehavior: Clip.antiAlias,
+        // 不再用整卡一层 InkWell：原来点「畅听会员 / 概念会员」两行也会
+        // 打开签到日历页——两行长得像独立入口却没有各自的点击目标。
+        // 现在三行各自可点（签到→日历、畅听/概念→会员详情），卡片只做容器。
         child: Material(
           color: Colors.transparent,
-          // 整卡可点击进入签到日历页
-          child: InkWell(
-            onTap: () => Navigator.of(context, rootNavigator: true).push(
-              MaterialPageRoute(builder: (_) => const SignInCalendarPage()),
-            ),
-            child: Padding(
+          child: Padding(
               padding: const EdgeInsets.all(AppSpacing.md),
               // IntrinsicHeight：让左侧入口与右侧两行会员等高
               child: IntrinsicHeight(
@@ -1200,11 +1167,11 @@ class _UserCenterPageState extends State<UserCenterPage> {
             ),
           ),
         ),
-      ),
     );
   }
 
-  /// 签到日历展示位：仅做视觉提示，点击由整张会员卡片统一处理。
+  /// 签到日历入口：自己接管点击（此前靠整张会员卡的 InkWell 兜底，
+  /// 导致会员两行也被一起带进签到页）。现在它是独立可点目标。
   Widget _buildCalendarEntry(ColorScheme cs, TextTheme tt) {
     return Container(
       width: 76,
@@ -1212,21 +1179,30 @@ class _UserCenterPageState extends State<UserCenterPage> {
         color: cs.surfaceContainerHighest,
         borderRadius: AppRadius.mdAll,
       ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.event_available, color: cs.primary),
-          const Gap(AppSpacing.xs),
-          Text(
-            '签到日历',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: tt.labelMedium?.copyWith(
-              fontWeight: FontWeight.w600,
-              color: cs.onSurface,
-            ),
+      clipBehavior: Clip.antiAlias,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: () => Navigator.of(context, rootNavigator: true).push(
+            MaterialPageRoute(builder: (_) => const SignInCalendarPage()),
           ),
-        ],
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.event_available, color: cs.primary),
+              const Gap(AppSpacing.xs),
+              Text(
+                '签到日历',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tt.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1253,9 +1229,9 @@ class _UserCenterPageState extends State<UserCenterPage> {
     return Row(
       children: [
         Container(
-          padding: const EdgeInsets.all(6),
+          padding: const EdgeInsets.all(AppSpacing.xs),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: AppRadius.smAll,
             color: dimmed ? cs.surfaceContainerHighest : iconBg,
           ),
           child: Icon(
@@ -1303,11 +1279,8 @@ class _UserCenterPageState extends State<UserCenterPage> {
             _actionItem(cs, Icons.bar_chart, '排行', () {
               AdaptiveNav.openDetail(context, (_) => const ListenRankingPage());
             }),
-            _actionItem(cs, Icons.auto_awesome, '年度总结', () {
-              AdaptiveNav.openDetail(
-                context,
-                (_) => const ListenWrappedPage(),
-              );
+            _actionItem(cs, Icons.auto_awesome, '年度回顾', () {
+              showListeningRewind(context);
             }),
             _actionItem(cs, Icons.cloud, '云盘', () {
               AdaptiveNav.openDetail(context, (_) => const CloudMusicPage());

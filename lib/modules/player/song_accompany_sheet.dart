@@ -6,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/build_flags.dart';
+import '../../core/utils/artwork_url.dart';
 import '../../data/models/song.dart';
 import '../../data/repositories/settings_repository.dart';
+import '../../widgets/glass/glass_sheet.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
 import '../../services/kugou_api/kugou_models.dart';
@@ -20,7 +22,7 @@ import '../../services/kugou_api/kugou_models.dart';
 void showSongAccompanySheet(BuildContext context, Song song) {
   // 伴唱功能总开关关闭时，任何入口都不再打开伴奏面板（兜底防漏）。
   if (!SettingsRepository.accompanyFeatureEnabled.value) return;
-  showModalBottomSheet(
+  showGlassModalSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -34,15 +36,6 @@ void showSongAccompanySheet(BuildContext context, Song song) {
       expand: false,
       builder: (innerCtx, scrollController) => Column(
         children: [
-          Container(
-            width: 32,
-            height: 4,
-            margin: const EdgeInsets.only(top: 12, bottom: 8),
-            decoration: BoxDecoration(
-              color: Theme.of(innerCtx).colorScheme.outline,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Row(
@@ -168,7 +161,8 @@ class _SongAccompanyViewState extends State<SongAccompanyView> {
         img?['img_5'] ??
         img?['sizable_cover'];
     if (raw == null) return null;
-    final url = raw.toString().replaceAll('{size}', '400');
+    final url =
+        resolveArtworkUriForPlatform(raw.toString(), fallbackSize: 400);
     return url.isEmpty ? null : url;
   }
 

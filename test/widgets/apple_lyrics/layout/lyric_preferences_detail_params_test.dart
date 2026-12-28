@@ -204,25 +204,25 @@ void main() {
     });
   });
 
-  /// 上方已播行跟随已播颜色：独立开关，默认关闭（= 历史白色背景行）。
+  /// 上方已播行跟随已播颜色：独立开关，默认开启。
   group('⑦ 上方行使用已播颜色 useAboveLinesPlayedColor', () {
-    test('默认关闭', () {
-      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isFalse);
+    test('默认开启', () {
+      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isTrue);
       expect(LyricPreferences.instance.useAboveLinesPlayedColor,
           equals(LyricPreferences.defaultUseAboveLinesPlayedColor));
     });
 
     test('setter 落盘到 lyric_above_lines_played_color', () async {
-      await LyricPreferences.instance.setUseAboveLinesPlayedColor(true);
-      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isTrue);
+      await LyricPreferences.instance.setUseAboveLinesPlayedColor(false);
+      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isFalse);
       final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getBool('lyric_above_lines_played_color'), isTrue);
+      expect(prefs.getBool('lyric_above_lines_played_color'), isFalse);
     });
 
-    test('reset 后回到默认关闭且 key 被移除', () async {
-      await LyricPreferences.instance.setUseAboveLinesPlayedColor(true);
+    test('reset 后回到默认开启且 key 被移除', () async {
+      await LyricPreferences.instance.setUseAboveLinesPlayedColor(false);
       await LyricPreferences.instance.reset();
-      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isFalse);
+      expect(LyricPreferences.instance.useAboveLinesPlayedColor, isTrue);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool('lyric_above_lines_played_color'), isNull);
     });
@@ -370,7 +370,7 @@ void main() {
     });
   });
 
-  /// 歌词字体柔边抗锯齿：独立开关，默认关闭（= 历史锐利字形）。
+  /// 歌词字体柔边抗锯齿：独立开关，默认关闭。
   group('⑩ 字体柔边抗锯齿 softEdgeAntiAlias', () {
     test('默认关闭', () {
       expect(LyricPreferences.instance.softEdgeAntiAlias, isFalse);

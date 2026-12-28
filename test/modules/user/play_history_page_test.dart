@@ -9,7 +9,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:md3music/modules/player/secondary_mini_player.dart';
 import 'package:md3music/modules/user/play_history_page.dart';
 import 'package:md3music/providers/kugou_provider.dart';
 import 'package:md3music/providers/listen_stats_provider.dart';
@@ -17,7 +16,6 @@ import 'package:md3music/providers/player_provider.dart';
 import 'package:md3music/providers/favorites_provider.dart';
 import 'package:md3music/providers/local_favorites_provider.dart';
 import 'package:md3music/services/kugou_api/kugou_api_client.dart';
-import 'package:md3music/widgets/song_list_item.dart';
 
 import '../../test_helpers/fake_secure_storage.dart';
 
@@ -31,7 +29,9 @@ void main() {
   late PlayerProvider player;
 
   setUp(() async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({
+      'settings_play_history_read_source': 'standard',
+    });
     installFakeSecureStorage();
     client = KugouApiClient();
     adapter = _HistoryApiAdapter();
@@ -131,6 +131,42 @@ void main() {
       expect(find.text('暂无本地歌曲播放记录'), findsOneWidget);
       expect(find.text('在线歌曲的播放记录请查看「云端历史」'), findsOneWidget);
     });
+
+    testWidgets('本地 Tab：播放全部只出现在顶栏，行内不再重复一颗', (tester) async {
+      await pumpPage(tester);
+
+      await tester.tap(find.text('本地歌曲').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // 回归：顶栏 [SplitPlayAllEntry] 已提供播放入口，行内「共 N 首」那行
+      // 的旧 `TextButton.icon('播放全部')` 曾在非玻璃态同时渲染，同一页出现
+      // 两个播放入口。非 TV 构建下必须只有一个。
+      //
+      // 顶栏那颗是纯图标分体钮（无文字），行内那颗带「播放全部」文字，
+      // 所以按文字断言即可区分：有文字 = 旧的重复按钮又回来了。
+      expect(find.text('播放全部'), findsNothing);
+    });
+
+    testWidgets('右上角数据源按钮：从酷狗音乐切到概念版并重新拉取', (tester) async {
+      await pumpPage(tester);
+
+      expect(find.text('酷狗音乐'), findsOneWidget);
+      expect(adapter.historyQueries, hasLength(1));
+
+      await tester.tap(find.text('酷狗音乐'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getString('settings_play_history_read_source'),
+        'concept',
+      );
+      expect(adapter.youthHistoryQueries, hasLength(1));
+      expect(find.text('概念版'), findsOneWidget);
+      expect(find.text('概念新歌'), findsOneWidget);
+    });
   });
 }
 
@@ -148,6 +184,26 @@ class _HistoryApiAdapter implements HttpClientAdapter {
     },
   ];
 
+  /// 概念版 `/youth/playhistory/get` 响应（默认一条，供切换源用例断言）
+  List<Map<String, dynamic>> youthResponses = [
+    {
+      'status': 1,
+      'data': {
+        'songs': [
+          {
+            'mxid': 1001,
+            'ot': 1800000000,
+            'pc': 1,
+            'info': {'hash': 'ch1', 'filename': '概念新歌'},
+          },
+        ],
+        'has_more': 0,
+      },
+    },
+  ];
+  final List<Map<String, String>> historyQueries = [];
+  final List<Map<String, String>> youthHistoryQueries = [];
+
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -156,6 +212,7 @@ class _HistoryApiAdapter implements HttpClientAdapter {
   ) async {
     final path = options.uri.path;
     if (path == '/user/history') {
+      historyQueries.add(options.uri.queryParameters);
       if (historyResponses.isNotEmpty) {
         return _json(historyResponses.removeAt(0));
       }
@@ -165,6 +222,16 @@ class _HistoryApiAdapter implements HttpClientAdapter {
           'data': {'list': []},
         },
       );
+    }
+    if (path == '/youth/playhistory/get') {
+      youthHistoryQueries.add(options.uri.queryParameters);
+      if (youthResponses.isNotEmpty) {
+        return _json(youthResponses.removeAt(0));
+      }
+      return _json(const {
+        'status': 1,
+        'data': {'songs': [], 'has_more': 0},
+      });
     }
     return _json(const {});
   }

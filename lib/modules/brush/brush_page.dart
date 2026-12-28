@@ -1,6 +1,6 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
@@ -8,6 +8,7 @@ import '../../widgets/md3_pull_to_refresh.dart';
 import '../../core/build_flags.dart';
 import '../../core/fx/waves/distortion_wave.dart';
 import '../../core/services/windows_fullscreen.dart';
+import '../../core/utils/artwork_url.dart';
 import '../../core/remote/tv_card_focus.dart';
 import '../../core/remote/tv_scroll_region.dart';
 
@@ -16,6 +17,7 @@ import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
 import '../player/mv_player_page.dart';
 import 'brush_vertical_page.dart';
+import '../../widgets/glass/glass_controls.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
 
 /// 「刷刷」页：展示 /brush 返回的推荐 feed 卡片列表。
@@ -386,8 +388,7 @@ class _BrushPageState extends State<BrushPage> {
     var s = v.toString();
     if (s.isEmpty) return null;
     if (s.startsWith('//')) s = 'https:$s';
-    s = s.replaceAll('{size}', '200');
-    return s;
+    return resolveArtworkUriForPlatform(s, fallbackSize: 200);
   }
 
   void _playCard(BrushCard card) {
@@ -418,12 +419,14 @@ class _BrushPageState extends State<BrushPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
+      extendBodyBehindAppBar: appBarFloats(context),
       appBar: ScrollAwareAppBar(
         title: '刷刷',
         opaque: true,
         scrollController: _scrollController,
         actions: [
-          IconButton(
+          // 液态玻璃：顶栏图标按钮统一走正圆玻璃（key 由构造转发，量位不受影响）。
+          AppIconButton(
             key: _verticalButtonKey,
             onPressed: _openVertical,
             tooltip: '竖屏模式',
@@ -446,7 +449,11 @@ class _BrushPageState extends State<BrushPage> {
                         child: ListView.builder(
                         controller: _scrollController,
                         physics: const AlwaysScrollableScrollPhysics(),
-                        padding: const EdgeInsets.only(bottom: 8),
+                        // 液态玻璃：显式 padding 关掉自动补白，补顶栏 / 底栏让位。
+                        padding: EdgeInsets.only(
+                          top: glassTopContentInset(context),
+                          bottom: glassBottomContentInset(context, min: 8),
+                        ),
                         itemCount: _cards.length + 1,
                         itemBuilder: (context, i) {
                           if (i == _cards.length) {

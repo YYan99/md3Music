@@ -13,6 +13,8 @@ import '../../core/theme/app_dimens.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_text_context_menu.dart';
 import '../../core/utils/app_toast.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_dialog.dart';
 import '../mcp/mcp_service.dart';
 import 'settings_group_heading.dart';
 
@@ -53,9 +55,8 @@ class _McpAgentSectionState extends State<McpAgentSection> {
         // MCP 服务总开关：默认关闭。关闭态下本页其余设置全部隐藏，
         // 且 McpService 不会 bind 任何端口。
         // search: AI 代理 接口 mcp 大模型 智能体 claude 调用 开关
-        SwitchListTile(
+        AppSwitchTile(
           title: const Text('启用 MCP 服务'),
-          subtitle: const Text('允许外部 AI 客户端通过 MCP 协议调用本应用的播放与检索能力'),
           value: settings.enabled,
           onChanged: (v) {
             AppHaptics.lightImpact(HapticCategory.control);
@@ -81,9 +82,9 @@ class _McpAgentSectionState extends State<McpAgentSection> {
         if (settings.enabled) ...<Widget>[
           SettingsGroupHeading('访问控制'),
           // search: 只读模式 权限 禁止 控制 播放
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('只读模式'),
-            subtitle: const Text('仅暴露读取类工具，禁止播放/暂停/切歌/调音量等控制'),
+            subtitle: const Text('禁止播放、切歌等控制操作'),
             value: settings.readOnly,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -91,9 +92,9 @@ class _McpAgentSectionState extends State<McpAgentSection> {
             },
           ),
           // search: 局域网 访问 远程 绑定 0.0.0.0 wifi
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('允许局域网访问'),
-            subtitle: const Text('绑定 0.0.0.0 并强制校验访问令牌；关闭时仅本机回环可达'),
+            subtitle: const Text('强制校验令牌；关闭时仅本机可达'),
             value: settings.bindLan,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -101,20 +102,30 @@ class _McpAgentSectionState extends State<McpAgentSection> {
             },
           ),
           // search: MCP 二次确认 写操作确认 安全 开关
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('写操作二次确认'),
-            subtitle: const Text('高风险写工具执行前在手机上弹窗确认，超时视为拒绝'),
+            subtitle: const Text('高风险操作前弹窗确认'),
             value: settings.requireConfirm,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
               unawaited(service.update(settings.copyWith(requireConfirm: v)));
             },
           ),
+          SettingsGroupHeading('调用通知'),
+          // search: 通知 系统通知 toast 提示 反馈 开关
+          AppSwitchTile(
+            title: const Text('调用结果通知'),
+            subtitle: const Text('每次调用后发系统通知'),
+            value: settings.notifyOnCall,
+            onChanged: (v) {
+              AppHaptics.lightImpact(HapticCategory.control);
+              unawaited(service.update(settings.copyWith(notifyOnCall: v)));
+            },
+          ),
           SettingsGroupHeading('工具分组'),
           // search: MCP 工具分组 播放控制 开关
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('播放与队列'),
-            subtitle: const Text('播放控制、进度音量、队列管理类工具'),
             value: settings.groupPlayer,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -122,9 +133,8 @@ class _McpAgentSectionState extends State<McpAgentSection> {
             },
           ),
           // search: MCP 工具分组 搜索 发现 歌单 榜单 开关
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('检索与发现'),
-            subtitle: const Text('搜索歌曲/歌单/专辑/歌手、歌词、榜单、每日推荐'),
             value: settings.groupDiscovery,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -132,9 +142,8 @@ class _McpAgentSectionState extends State<McpAgentSection> {
             },
           ),
           // search: MCP 工具分组 收藏 歌单修改 开关
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('曲库修改'),
-            subtitle: const Text('收藏歌曲、加入歌单等写操作（配合二次确认）'),
             value: settings.groupLibraryWrite,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -142,9 +151,8 @@ class _McpAgentSectionState extends State<McpAgentSection> {
             },
           ),
           // search: MCP 工具分组 均衡器 睡眠定时 桌面歌词 开关
-          SwitchListTile(
+          AppSwitchTile(
             title: const Text('应用功能'),
-            subtitle: const Text('睡眠定时、均衡器、桌面歌词、输出模式查询'),
             value: settings.groupAppFeatures,
             onChanged: (v) {
               AppHaptics.lightImpact(HapticCategory.control);
@@ -210,7 +218,7 @@ class _McpAgentSectionState extends State<McpAgentSection> {
           ListTile(
             leading: Icon(Icons.menu_book_outlined, color: colorScheme.primary),
             title: const Text('使用指南'),
-            subtitle: const Text('完整功能介绍、接入方式与常见问题（GitHub）'),
+            subtitle: const Text('接入方式与常见问题'),
             trailing: Icon(
               Icons.open_in_new,
               size: 20,
@@ -326,22 +334,11 @@ class _McpAgentSectionState extends State<McpAgentSection> {
   }
 
   Future<void> _confirmResetToken(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重置访问令牌'),
-        content: const Text('重置后，已配置的 AI 客户端需要更新令牌才能继续连接。'),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('重置'),
-          ),
-        ],
-      ),
+      title: '重置访问令牌',
+      content: '重置后，已配置的 AI 客户端需要更新令牌才能继续连接。',
+      confirmText: '重置',
     );
     if (confirmed != true || !context.mounted) return;
     await context.read<McpService>().regenerateToken();

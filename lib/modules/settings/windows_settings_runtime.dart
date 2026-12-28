@@ -103,6 +103,10 @@ class WindowsSettingsRuntime {
         .getHideNavBarOnSecondaryPages();
     kNavBarScrollCollapseEnabled.value = await repo
         .getNavBarScrollCollapseEnabled();
+    // 播放条下沉为胶囊：与上一项互斥（两项都为真时保留旧开关，见 main.dart 播种）。
+    kMiniPlayerScrollSinkEnabled.value = kNavBarScrollCollapseEnabled.value
+        ? false
+        : await repo.getMiniPlayerScrollSinkEnabled();
     final isPad =
         device?.deviceType == DeviceType.pad ||
         (device?.deviceType != DeviceType.phone &&
@@ -133,6 +137,8 @@ class WindowsSettingsRuntime {
     DepthCoverService.enabledSignal.value = await repo.getDepthCoverEnabled();
     miniPlayerSwipeSwitchEnabled.value = await repo
         .getMiniPlayerSwipeSwitchEnabled();
+    SettingsRepository.coverSwipeSwitchEnabled.value = await repo
+        .getCoverSwipeSwitchEnabled();
     kSeekBarWaveEnabled.value = await repo.getSeekBarWaveEnabled();
     kCoverShadowIntensity.value = await repo.getCoverShadowStrength();
     kLandscapeDetachedControlsEnabled.value = await repo

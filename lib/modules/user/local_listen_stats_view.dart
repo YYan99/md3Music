@@ -1,12 +1,13 @@
 import 'package:dpad/dpad.dart';
 import 'package:m3e_core/m3e_core.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 
 import '../../core/build_flags.dart';
 import '../../core/theme/app_dimens.dart';
 import '../../core/utils/app_toast.dart';
 import '../../providers/local_listen_stats_provider.dart';
+import 'listening_rewind/listening_rewind_page.dart';
 
 /// 本地听歌统计视图（听歌统计页「本地」数据源 Tab 的内容）。
 ///
@@ -19,7 +20,14 @@ import '../../providers/local_listen_stats_provider.dart';
 /// 趋势图为静态等高 Container 列（零图表库、无常驻动画，功耗友好）；
 /// TV 构建下榜单行与趋势柱用 [DpadFocusable] 包裹保证遥控器焦点可达。
 class LocalListenStatsView extends StatefulWidget {
-  const LocalListenStatsView({super.key});
+  const LocalListenStatsView({super.key, this.topInset = 0});
+
+  /// 滚动内容顶部额外让出的高度（dp）。
+  ///
+  /// 宿主页处于玻璃态并把本视图放到浮顶栏下方时，用它让出「顶栏 + 遮罩
+  /// overhang」的净空；独立使用（非玻璃 / widget 测试）时保持默认 0，
+  /// 逐像素与改动前一致。
+  final double topInset;
 
   @override
   State<LocalListenStatsView> createState() => _LocalListenStatsViewState();
@@ -94,10 +102,30 @@ class _LocalListenStatsViewState extends State<LocalListenStatsView> {
       onRefresh: _reload,
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(AppSpacing.lg),
+        // 显式 padding 关掉了 ScrollView 对 MediaQuery 的自动补白：玻璃态宿主
+        // 要求的顶部让位由 [widget.topInset] 传入，底部系统净空在这里补一遍。
+        // topInset 为 0（独立使用 / 非玻璃宿主）时底部保持原值，逐像素不变。
+        padding: EdgeInsets.fromLTRB(
+          AppSpacing.lg,
+          AppSpacing.lg + widget.topInset,
+          AppSpacing.lg,
+          widget.topInset > 0
+              ? AppSpacing.lg + MediaQuery.paddingOf(context).bottom
+              : AppSpacing.lg,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.tonalIcon(
+                key: const ValueKey<String>('local_stats_rewind_entry'),
+                onPressed: () => showListeningRewind(context),
+                icon: const Icon(Icons.auto_awesome, size: 18),
+                label: const Text('收听回顾'),
+              ),
+            ),
+            const Gap(AppSpacing.md),
             _buildRangeSwitch(stats.selectedRange),
             const Gap(AppSpacing.md),
             // 已有内容后再加载（切范围/刷新）：顶部细进度条提示，不整页转圈

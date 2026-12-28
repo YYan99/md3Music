@@ -1,5 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
 import 'package:provider/provider.dart';
@@ -7,10 +7,12 @@ import 'package:provider/provider.dart';
 import '../../core/remote/tv_card_focus.dart';
 import '../../core/remote/tv_scroll_region.dart';
 import '../../core/theme/app_dimens.dart';
+import '../../core/glass/glass_mode.dart';
 import '../../core/utils/app_toast.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_api_client.dart';
 import '../../services/kugou_api/kugou_models.dart';
+import '../../widgets/glass/glass_dialog.dart';
 import '../../widgets/playlist_cover_hero.dart';
 import '../../widgets/scroll_aware_app_bar.dart';
 import '../../widgets/song_list_item.dart';
@@ -416,30 +418,19 @@ class _ChannelDetailPageState extends State<ChannelDetailPage> {
     }
   }
 
-  void _showLoginRequiredDialog() {
-    showDialog(
+  Future<void> _showLoginRequiredDialog() async {
+    final go = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('请先登录'),
-        content: const Text('该操作需要登录账号，是否前往登录？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.of(ctx).pop();
-              Navigator.of(context,
-                rootNavigator: true,
-              ).push(
-                MaterialPageRoute(builder: (_) => const LoginPage()));
-            },
-            child: const Text('去登录'),
-          ),
-        ],
-      ),
+      title: '请先登录',
+      content: '该操作需要登录账号，是否前往登录？',
+      confirmText: '去登录',
+      filled: false,
     );
+    if (go != true || !mounted) return;
+    await Navigator.of(context,
+      rootNavigator: true,
+    ).push(
+      MaterialPageRoute(builder: (_) => const LoginPage()));
   }
 
   /// 播放音乐故事整表（仅含可播放项）。
@@ -473,7 +464,21 @@ class _ChannelDetailPageState extends State<ChannelDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 液态玻璃开关翻转（含冷启动从持久化载入）时本页必须自己重建：GlassLayer
+    // 只换宿主 Scope，缓存的页面子树不会重跑 build，否则 extendBodyBehindAppBar /
+    // 顶部内衬会一直停在载入前的值（charts_page 的既有教训）。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) => _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
+    final bool glass = glassAppBarFloats();
     return Scaffold(
+      // body 延伸到顶栏之下：这是「内容能滚到栏后、遮罩有东西可透」的前提。
+      // 玻璃态下五件套缺这一条，顶栏就浮不起来，遮罩背后永远是空的。
+      extendBodyBehindAppBar: glass || frostAppBarFloats(context),
       appBar: ScrollAwareAppBar(
         title: _name,
         scrollController: _scrollController,
@@ -484,7 +489,10 @@ class _ChannelDetailPageState extends State<ChannelDetailPage> {
         child: _isLoading
           ? ListView(
               controller: _scrollController,
-              padding: const EdgeInsets.only(bottom: AppSpacing.xl),
+              padding: EdgeInsets.only(
+                top: glassTopContentInsetWithMask(context),
+                bottom: glassBottomContentInset(context, min: AppSpacing.xl),
+              ),
               children: [
                 _buildHeader(context),
                 const Padding(
@@ -497,7 +505,10 @@ class _ChannelDetailPageState extends State<ChannelDetailPage> {
               onRefresh: () => _load(showLoading: false),
               child: ListView(
                 controller: _scrollController,
-                padding: const EdgeInsets.only(bottom: AppSpacing.xl),
+                padding: EdgeInsets.only(
+                  top: glassTopContentInsetWithMask(context),
+                  bottom: glassBottomContentInset(context, min: AppSpacing.xl),
+                ),
                 children: [
                   _buildHeader(context),
                   if (!_amway.isEmpty) _buildAmway(context),

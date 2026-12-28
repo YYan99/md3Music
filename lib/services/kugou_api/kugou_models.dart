@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/utils/artwork_url.dart';
 import '../../data/models/album.dart';
 import '../../data/models/artist.dart';
 import '../../data/models/playlist.dart';
@@ -43,8 +44,13 @@ Future<void> warmLoudnessCache() async {
 Future<void> _persistLoudnessCache() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final entries = kugouUrlLoudness.entries
-        .take(_kugouLoudnessMax)
+    // 新条目由 _rememberLoudness 先 remove 再写入，顺序即新旧顺序（尾部最新），
+    // 截断必须取尾部，否则缓存满 300 条后落盘永远停留在最早的一批。
+    final all = kugouUrlLoudness.entries.toList();
+    final start =
+        all.length > _kugouLoudnessMax ? all.length - _kugouLoudnessMax : 0;
+    final entries = all
+        .sublist(start)
         .map((e) => {'u': e.key, 'l': e.value.lufs, 'p': e.value.peak})
         .toList();
     await prefs.setString(_kugouLoudnessPrefsKey, jsonEncode(entries));
@@ -252,7 +258,7 @@ class KugouAlbumBrief {
         break;
       }
     }
-    final rawCover = _resolveArtworkUri(rawCoverValue);
+    final rawCover = _resolveCoverUri(rawCoverValue);
 
     // 年份：优先 publish_time（秒级时间戳），否则从日期字符串取前 4 位。
     // publishtime 是 mobile_newalbum_sp 的真实字段（"YYYY-MM-DD HH:MM:SS"）。
@@ -374,7 +380,7 @@ class KugouPlaylistBrief {
         json['specialid'] ?? json['id'] ?? json['global_collection_id'] ?? '',
       ),
       name: _cleanName(json['specialname'] ?? json['name'] ?? ''),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         // sizable_cover 是 /kmr/v2/albums 等接口实际返回的封面字段，
         // 与 KugouSongDetail.fromJson 保持一致的字段集
         json['sizable_cover'] ??
@@ -439,6 +445,9 @@ class KugouSongDetail {
   final String? albumName;
   final String? artistId;
   final String? artistName;
+  /// 多歌手署名（`authors[]` 优先，其次 `singerinfo[]` / `Singers[]`）。
+  /// `/artist/audios/new` 每首带 `authors`，这是合唱曲准确归属与直达的依据。
+  final List<SongArtistCredit> artistCredits;
   final String songName;
   final int duration;
   final String? sqHash;
@@ -465,6 +474,7 @@ class KugouSongDetail {
     this.albumName,
     this.artistId,
     this.artistName,
+    this.artistCredits = const [],
     required this.songName,
     this.duration = 0,
     this.sqHash,
@@ -488,6 +498,7 @@ class KugouSongDetail {
     String? albumName,
     String? albumId,
     String? artistId,
+    List<SongArtistCredit>? artistCredits,
     String? artworkUri,
     String? curMark,
     String? albumAudioId,
@@ -498,6 +509,7 @@ class KugouSongDetail {
       albumName: albumName ?? this.albumName,
       artistId: artistId ?? this.artistId,
       artistName: artistName,
+      artistCredits: artistCredits ?? this.artistCredits,
       songName: songName,
       duration: duration,
       sqHash: sqHash,
@@ -566,50 +578,77 @@ class KugouSongDetail {
     }
     merged.addAll(json);
     final json2 = merged;
-    // 处理 singerinfo / authors / Singers 数组格式
+    // 处理 singerinfo / Singers / authors 数组格式。
+    // 同时把署名整理成 [SongArtistCredit] 列表：每首可能有多位歌手（合唱曲），
+    // 下游靠它做精确的歌手归属与直达。展示名优先级保持历史口径
+    // （singerinfo > Singers > authors）；对外署名优先取 kmr/v2 的 `authors`。
     String? artistName;
     String? artistIdFromSingerInfo;
-    final singerinfo = json2['singerinfo'];
-    if (singerinfo is List && singerinfo.isNotEmpty) {
-      final names = <String>[];
-      for (final s in singerinfo) {
-        if (s is Map) {
-          final n = s['name']?.toString();
-          if (n != null && n.isNotEmpty) names.add(n);
-          artistIdFromSingerInfo ??= s['id']?.toString();
+    List<SongArtistCredit> parseArtistCredits(
+      dynamic raw, {
+      required bool authors,
+    }) {
+      if (raw is! List) return const [];
+      final out = <SongArtistCredit>[];
+      for (final entry in raw) {
+        if (entry is! Map) continue;
+        // `/artist/audios/new`（openapi kmr/v2）与 `/krm/audio` 的 authors
+        // 条目把歌手本体放在 `base` 子对象里（已拍平的接口则直接是本体）。
+        // 不剥这层会让歌手页歌曲的 artistCredits 全空，多歌手菜单只能退回
+        // song.artistId——从其他歌手页播出的合作曲点首位歌手会跳错歌手页。
+        final base = entry['base'];
+        final s = base is Map ? base : entry;
+        // 键集保持各自源的历史口径：Singers/singerinfo 只认 name/id，
+        // 不把 kmr 的 author_name 混进来（否则会改变既有「退回顶层 SingerName」行为）。
+        final id = (authors ? (s['author_id'] ?? '') : (s['id'] ?? ''))
+            .toString()
+            .trim();
+        final name = (authors ? (s['author_name'] ?? '') : (s['name'] ?? ''))
+            .toString()
+            .trim();
+        if (id.isEmpty && name.isEmpty) continue;
+        // 同一歌手（同 id 或同名）只记一次，防上游重复条目。
+        if (out.any((c) =>
+            (id.isNotEmpty && c.id == id) ||
+            (name.isNotEmpty && c.name == name))) {
+          continue;
+        }
+        out.add(SongArtistCredit(id: id, name: name));
+      }
+      return out;
+    }
+
+    final authorCredits = parseArtistCredits(json2['authors'], authors: true);
+    final singerinfoCredits =
+        parseArtistCredits(json2['singerinfo'], authors: false);
+    final singersCredits =
+        parseArtistCredits(json2['Singers'] ?? json2['singers'], authors: false);
+    final sources = [singerinfoCredits, singersCredits, authorCredits];
+    // 展示名沿用历史优先级：singerinfo > Singers > authors，且某一源没有
+    // 任何非空名字时继续往下一源找（与旧 if 链逐级回退等价）。
+    for (final source in sources) {
+      final names =
+          source.map((c) => c.name).where((s) => s.isNotEmpty).toList();
+      if (names.isEmpty) continue;
+      artistName = names.join('、');
+      break;
+    }
+    for (final source in sources) {
+      String? firstId;
+      for (final c in source) {
+        if (c.id.isNotEmpty) {
+          firstId = c.id;
+          break;
         }
       }
-      if (names.isNotEmpty) artistName = names.join('、');
-    }
-    // /search 返回 Singers 数组（元素为 {name, id}），与 singerinfo 同构。
-    // 该接口没有 singerinfo/authors，只有 Singers + 标量 SingerName。
-    if (artistName == null || artistName.isEmpty) {
-      final singers = json2['Singers'] ?? json2['singers'];
-      if (singers is List && singers.isNotEmpty) {
-        final names = <String>[];
-        for (final s in singers) {
-          if (s is Map) {
-            final n = s['name']?.toString();
-            if (n != null && n.isNotEmpty) names.add(n);
-            artistIdFromSingerInfo ??= s['id']?.toString();
-          }
-        }
-        if (names.isNotEmpty) artistName = names.join('、');
+      if (firstId != null) {
+        artistIdFromSingerInfo ??= firstId;
+        break;
       }
     }
-    // kmr/v2 API 返回 authors 数组，兼容处理
-    if (artistName == null || artistName.isEmpty) {
-      final authors = json2['authors'];
-      if (authors is List && authors.isNotEmpty) {
-        artistName = authors
-            .map((a) => (a is Map ? a['author_name']?.toString() : '') ?? '')
-            .where((s) => s.isNotEmpty)
-            .join('、');
-        if (artistIdFromSingerInfo == null && authors.first is Map) {
-          artistIdFromSingerInfo = authors.first['author_id']?.toString();
-        }
-      }
-    }
+    final artistCredits = authorCredits.isNotEmpty
+        ? authorCredits
+        : (singerinfoCredits.isNotEmpty ? singerinfoCredits : singersCredits);
 
     // SingerId / AuthorID 在 /search 等接口中是数组（如 [4490]），
     // 在另一些接口中是标量字符串。两种形态都要能取出首个非空 id。
@@ -700,6 +739,7 @@ class KugouSongDetail {
       ),
       songName: songName,
       artistName: resolvedArtistName,
+      artistCredits: artistCredits,
       // 不同时长字段单位不统一：部分接口（如搜索）返回毫秒，部分返回秒。
       // 统一归一化：原始值 > 10000 视为毫秒，除以 1000。
       duration: _normalizeDuration(
@@ -774,7 +814,7 @@ class KugouSongDetail {
             json2['mixsongid'] ??
             json2['add_mixsongid'],
       ),
-      artworkUri: _resolveArtworkUri(
+      artworkUri: _resolveCoverUri(
         json2['sizable_cover'] ??
             json2['album_sizable_cover'] ??
             json2['Image'] ??
@@ -835,6 +875,7 @@ class KugouSongDetail {
       isOnline: true,
       albumId: albumId,
       artistId: artistId,
+      artistCredits: artistCredits,
       artworkUri: artworkUri,
       albumAudioId: albumAudioId,
       fileId: fileId,
@@ -873,6 +914,28 @@ class KugouPlayUrl {
     final source = data is Map<String, dynamic>
         ? {...json, ...data}
         : json;
+    // /song/url/new（/v6/priv_url）把 volume/volume_peak/volume_gain 放在
+    // data[0].info 下，响度读取以 info 为底层、外层字段优先。
+    final infoRaw = source['info'] ?? (data is Map ? data['info'] : null);
+    final loudness = infoRaw is Map
+        ? {...Map<String, dynamic>.from(infoRaw), ...source}
+        : source;
+    final lufsRaw = _optDouble(loudness['volume'] ?? loudness['volume_lufs']);
+    // 与 EchoMusic resolveTrackLoudness 同口径校验：上游未分析时以 "0" 占位，
+    // 合法集总响度必在 (-70, 0) LUFS，否则视为无响度，避免按 0 LUFS 误压 -14dB。
+    final lufs = lufsRaw != null && lufsRaw > -70 && lufsRaw < 0
+        ? lufsRaw
+        : null;
+    final peakRaw = _optDouble(loudness['volume_peak'] ?? loudness['volumePeak']);
+    final volumePeakDb =
+        lufs != null && peakRaw != null && peakRaw >= -120 && peakRaw <= 24
+        ? peakRaw
+        : null;
+    final gainRaw = _optDouble(loudness['volume_gain'] ?? loudness['volumeGain']);
+    final volumeGainDb =
+        lufs != null && gainRaw != null && gainRaw >= -24 && gainRaw <= 24
+        ? gainRaw
+        : null;
     dynamic rawUrl = json['url'] ?? json['play_url'] ?? '';
     String url;
     if (rawUrl is List && rawUrl.isNotEmpty) {
@@ -904,9 +967,9 @@ class KugouPlayUrl {
       ),
       quality: _str(json['quality'] ?? '128'),
       isTrial: isTrial,
-      volumeLufs: _optDouble(source['volume'] ?? source['volume_lufs']),
-      volumePeakDb: _optDouble(source['volume_peak'] ?? source['volumePeak']),
-      volumeGainDb: _optDouble(source['volume_gain'] ?? source['volumeGain']),
+      volumeLufs: lufs,
+      volumePeakDb: volumePeakDb,
+      volumeGainDb: volumeGainDb,
     ).. _rememberLoudness();
   }
 
@@ -1005,7 +1068,7 @@ class KugouRank {
             '',
       ),
       name: _str(json['rankname'] ?? json['name'] ?? ''),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         json['imgurl'] ??
             json['img_9'] ??
             json['banner_9'] ??
@@ -1053,7 +1116,7 @@ class KugouPlaylist {
         json['specialid'] ?? json['id'] ?? json['global_collection_id'] ?? '',
       ),
       name: _str(json['specialname'] ?? json['name'] ?? ''),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         // sizable_cover 是 /kmr/v2/albums 等接口实际返回的封面字段，
         // 与 KugouSongDetail.fromJson 保持一致的字段集
         json['sizable_cover'] ??
@@ -1632,6 +1695,15 @@ class KugouArtistAudios {
 
   factory KugouArtistAudios.fromJson(Map<String, dynamic> json) {
     dynamic rawData = json['data'] ?? json;
+    // 个别网关会在 data 里再包一层 data（{data:{data:{info:[...]}}}），
+    // 这一层没有列表键时才剥开，避免误伤正常的 {data:{total, info}}。
+    if (rawData is Map &&
+        rawData['list'] == null &&
+        rawData['songs'] == null &&
+        rawData['info'] == null &&
+        rawData['data'] is Map) {
+      rawData = rawData['data'];
+    }
     List<dynamic> list;
     if (rawData is List) {
       list = rawData;
@@ -1650,7 +1722,11 @@ class KugouArtistAudios {
     }
 
     return KugouArtistAudios(
-      songs: list.map((e) => KugouSongDetail.fromJson(e as Map<String, dynamic>)).toList(),
+      songs: [
+        for (final e in list)
+          if (e is Map)
+            KugouSongDetail.fromJson(Map<String, dynamic>.from(e)),
+      ],
       total: parsedTotal,
     );
   }
@@ -1664,6 +1740,7 @@ class KugouAlbumDetail {
   final String? description;
   final int songCount;
   final String? publishDate;
+  final String? language;
   final String? globalCollectionId;
   final String? artistId;
 
@@ -1675,6 +1752,7 @@ class KugouAlbumDetail {
     this.description,
     this.songCount = 0,
     this.publishDate,
+    this.language,
     this.globalCollectionId,
     this.artistId,
   });
@@ -1695,7 +1773,7 @@ class KugouAlbumDetail {
             json['name'] ??
             '',
       ),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         // sizable_cover 是 /kmr/v2/albums 等接口实际返回的封面字段，
         // 与 KugouSongDetail.fromJson 保持一致的字段集
         json['sizable_cover'] ??
@@ -1719,6 +1797,9 @@ class KugouAlbumDetail {
       publishDate: _strNull(
         json['publishtime'] ?? json['publish_date'] ?? json['PublishDate'],
       ),
+      // language 由上游 /kmr/v2/albums 的 fields 显式请求（album.rs:70），
+      // 早先模型没接，字段到了 Dart 侧就被丢弃。
+      language: _strNull(json['language']),
       globalCollectionId: _strNull(json['global_collection_id'] ?? json['gid']),
       artistId: _strNull(
         (() {
@@ -1905,17 +1986,27 @@ final RegExp _isoOffsetPattern = RegExp(r'[+-]\d{2}:?\d{2}$');
 String? _resolveFirstArtwork(List<dynamic> candidates) {
   for (final c in candidates) {
     if (c != null && c.toString().isNotEmpty) {
-      return _resolveArtworkUri(c);
+      return _resolveCoverUri(c);
     }
   }
   return null;
 }
 
+/// 头像/图标等非封面图：保持接口下发的 400 模板替换规则。
 String? _resolveArtworkUri(dynamic v) {
   if (v == null) return null;
   final s = v.toString();
   if (s.isEmpty) return null;
   return s.replaceAll('{size}', '400');
+}
+
+/// 封面图：Windows 默认直接取 1440（含 `{size}` 模板与旧 400 档链接），
+/// Android 保持 400 不变。
+String? _resolveCoverUri(dynamic v) {
+  if (v == null) return null;
+  final s = v.toString();
+  if (s.isEmpty) return null;
+  return resolveArtworkUriForPlatform(s, fallbackSize: 400);
 }
 
 List<KugouPlaylistBrief> _parsePlList(dynamic v) {
@@ -2802,21 +2893,87 @@ class KugouFmInfo {
   final String? coverUrl;
   final String? desc;
 
+  /// /fm/class 的父子层级：parentId=0 为大类下的主频道，其余为子风格。
+  final String parentId;
+  final String classId;
+  final String className;
+  final int fmtype;
+
   const KugouFmInfo({
     required this.id,
     required this.name,
     this.coverUrl,
     this.desc,
+    this.parentId = '0',
+    this.classId = '',
+    this.className = '',
+    this.fmtype = 2,
   });
+
+  bool get hasParent => parentId.isNotEmpty && parentId != '0';
 
   factory KugouFmInfo.fromJson(Map<String, dynamic> json) {
     return KugouFmInfo(
-      id: _str(json['id'] ?? json['fm_id'] ?? ''),
-      name: _str(json['name'] ?? json['fm_name'] ?? ''),
-      coverUrl: _resolveArtworkUri(
-        json['img'] ?? json['imgurl'] ?? json['cover'],
+      id: _str(json['fmid'] ?? json['id'] ?? json['fm_id'] ?? ''),
+      name: _str(json['fmname'] ?? json['name'] ?? json['fm_name'] ?? ''),
+      coverUrl: _resolveCoverUri(
+        json['imgurl'] ??
+            json['img'] ??
+            json['cover'] ??
+            json['banner'],
       ),
-      desc: _strNull(json['desc'] ?? json['description']),
+      desc: _strNull(
+        json['description'] ?? json['desc'] ?? json['intro'],
+      ),
+      parentId: _str(json['parentId'] ?? json['parent_id'] ?? '0'),
+      classId: _str(json['classid'] ?? json['class_id'] ?? ''),
+      className: _str(json['classname'] ?? json['class_name'] ?? ''),
+      fmtype: _parseInt(json['fmtype'] ?? 2),
+    );
+  }
+}
+
+/// 电台大类（/fm/class 的 data.class_list 项）。
+class KugouFmClass {
+  final String id;
+  final String name;
+  final int sort;
+  final List<KugouFmInfo> stations;
+
+  const KugouFmClass({
+    required this.id,
+    required this.name,
+    this.sort = 0,
+    this.stations = const [],
+  });
+
+  List<KugouFmInfo> get roots =>
+      stations.where((station) => !station.hasParent).toList();
+
+  List<KugouFmInfo> childrenOf(String parentId) => stations
+      .where((station) => station.parentId == parentId)
+      .toList(growable: false);
+
+  factory KugouFmClass.fromJson(Map<String, dynamic> json) {
+    final raw = json['fmlist'] ?? json['list'] ?? json['info'];
+    final stations = <KugouFmInfo>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is! Map) continue;
+        final station = KugouFmInfo.fromJson(
+          item.map((key, value) => MapEntry(key.toString(), value)),
+        );
+        if (station.id.isEmpty || station.name.isEmpty) continue;
+        stations.add(station);
+      }
+    }
+    final id = _str(json['classid'] ?? json['id'] ?? '');
+    final name = _str(json['classname'] ?? json['name'] ?? '');
+    return KugouFmClass(
+      id: id,
+      name: name,
+      sort: _parseInt(json['sort_app'] ?? json['sort'] ?? 0),
+      stations: stations,
     );
   }
 }
@@ -2866,7 +3023,7 @@ class KugouSceneTag {
       tagId: _str(json['tag_id'] ?? json['id'] ?? ''),
       name: _str(json['tag_name'] ?? json['name'] ?? json['title'] ?? ''),
       contentType: _parseIntOrNull(json['content_type'] ?? json['types']),
-      picUrl: _resolveArtworkUri(
+      picUrl: _resolveCoverUri(
         json['pic'] ?? json['imgurl'] ?? json['img'] ?? json['cover'],
       ),
     );
@@ -3019,7 +3176,7 @@ class KugouThemeInfo {
     return KugouThemeInfo(
       id: _str(json['id'] ?? json['theme_id'] ?? ''),
       name: _str(json['name'] ?? json['theme_name'] ?? ''),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         json['img'] ?? json['imgurl'] ?? json['cover'],
       ),
       songCount: _parseInt(json['songcount'] ?? json['song_count'] ?? 0),
@@ -3092,7 +3249,7 @@ class KugouSheetInfo {
       name: _str(
         json['name'] ?? json['sheet_name'] ?? json['specialname'] ?? '',
       ),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         json['img'] ??
             json['imgurl'] ??
             json['cover'] ??
@@ -3148,23 +3305,38 @@ class KugouYouthChannel {
     return KugouYouthChannel(
       id: _str(
         json['global_collection_id'] ??
+            json['global_collectionid'] ??
             json['id'] ??
             json['channel_id'] ??
             json['channelid'] ??
+            json['gid'] ??
             '',
       ),
       name: _str(
-        json['name'] ?? json['channel_name'] ?? json['channelname'] ?? '',
+        json['name'] ??
+            json['channel_name'] ??
+            json['channelname'] ??
+            json['title'] ??
+            '',
       ),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         json['channel_avatar'] ??
             json['channel_cover'] ??
+            json['channel_icon'] ??
+            json['avatar'] ??
             json['img'] ??
             json['imgurl'] ??
             json['cover'] ??
-            json['pic'],
+            json['pic'] ??
+            json['sizable_cover'],
       ),
-      desc: _strNull(json['intro'] ?? json['desc'] ?? json['description']),
+      desc: _strNull(
+        json['intro'] ??
+            json['channel_intro'] ??
+            json['desc'] ??
+            json['channel_desc'] ??
+            json['description'],
+      ),
     );
   }
 }
@@ -3197,7 +3369,7 @@ class KugouLongAudioAlbum {
             json['title'] ??
             '',
       ),
-      coverUrl: _resolveArtworkUri(
+      coverUrl: _resolveCoverUri(
         json['sizable_cover'] ??
             json['img'] ??
             json['imgurl'] ??
@@ -3278,7 +3450,7 @@ class KugouLongAudioAudio {
           ),
         ),
       ),
-      artworkUri: _resolveArtworkUri(
+      artworkUri: _resolveCoverUri(
         unionCover ?? json['img'] ?? json['imgurl'] ?? json['cover'],
       ),
       albumAudioId: _strNull(json['album_audio_id']),
@@ -3821,15 +3993,42 @@ int? _listenItemPlayCount(Map<String, dynamic> item) {
   return null;
 }
 
-/// 播放时间候选字段 → 归一化为秒级时间戳（≤10 位视为秒，>10 位视为毫秒）。
-int _listenItemTimestampSec(Map<String, dynamic> item) {
-  for (final key in const ['timestamp', 'time', 'ot', 'play_time', 'last_time']) {
+/// 历史记录时间戳合理范围（秒）：2000-01-01 ~ 2100-01-01。
+/// 用来过滤 `time`/`timestamp` 等字段里可能混入的时长、序号等非 Unix 时间值。
+const int _minHistoryTimestampSec = 946684800;
+const int _maxHistoryTimestampSec = 4102444800;
+
+/// 单层记录里的播放时间 → 归一化为秒级时间戳（>10 位视为毫秒）。
+/// `ot` 是 `/user/history` 与概念版 `/youth/playhistory/get` 已确认的播放时间，
+/// 必须优先；其余别名只在缺失时兜底，避免条目上的其他 `time` 字段带偏排序。
+int _historyTimestampFromMap(Map<String, dynamic> item) {
+  for (final key in const ['ot', 'play_time', 'last_time', 'timestamp', 'time']) {
     final v = item[key];
     final n = v is num
-        ? v.toInt()
+        ? (v.isFinite ? v.toInt() : null)
         : int.tryParse('${v ?? ''}');
     if (n == null || n <= 0) continue;
-    return n <= 9999999999 ? n : n ~/ 1000;
+    final sec = n <= 9999999999 ? n : n ~/ 1000;
+    if (sec < _minHistoryTimestampSec || sec > _maxHistoryTimestampSec) {
+      continue;
+    }
+    return sec;
+  }
+  return 0;
+}
+
+/// 播放时间候选字段 → 归一化为秒级时间戳；无有效时间返回 0。
+int _listenItemTimestampSec(Map<String, dynamic> item) {
+  final direct = _historyTimestampFromMap(item);
+  if (direct > 0) return direct;
+  // 兼容记录元数据包在记录层（history / play_history / record）的响应；
+  // 不读取歌曲 info，避免把 info 里的时长等字段误当播放时间。
+  for (final key in const ['history', 'play_history', 'record']) {
+    final inner = item[key];
+    if (inner is Map) {
+      final ts = _historyTimestampFromMap(Map<String, dynamic>.from(inner));
+      if (ts > 0) return ts;
+    }
   }
   return 0;
 }
@@ -3959,7 +4158,8 @@ class KugouHistorySnapshot {
         // 单条解析失败跳过，不影响整页
       }
     }
-    // 翻页游标：响应未文档化，多候选防御式提取（实调确认后可收窄）
+    // 翻页游标：旧接口 `/user/history` 响应未文档化，多候选防御式提取；
+    // 概念版 `/youth/playhistory/get` 明确有 data.bp（实调后可收窄候选）。
     String? nextBp;
     for (final scope in <Map<String, dynamic>>[dataMap, json]) {
       for (final key in const ['bp', 'next_bp', 'nextBp', 'cursor']) {
@@ -3973,6 +4173,23 @@ class KugouHistorySnapshot {
       }
       if (nextBp != null) break;
     }
+    // `has_more` 明确为 0/false 时不再把 bp 当下一页游标（概念版可能始终回传 bp）。
+    // 旧接口该字段为 1/缺失；缺失时维持原有「有 bp 即认为还有更多」的行为。
+    bool? hasMore;
+    for (final scope in <Map<String, dynamic>>[dataMap, json]) {
+      final v = scope['has_more'];
+      if (v == null) continue;
+      if (v is bool) {
+        hasMore = v;
+        break;
+      }
+      final n = v is num ? v.toInt() : int.tryParse('$v');
+      if (n != null) {
+        hasMore = n != 0;
+        break;
+      }
+    }
+    if (hasMore == false) nextBp = null;
     return KugouHistorySnapshot(entries: entries, nextBp: nextBp, ok: ok);
   }
 }

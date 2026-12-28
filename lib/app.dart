@@ -4,16 +4,31 @@ import 'dart:ui';
 
 import 'package:dpad/dpad.dart';
 import 'package:flutter/foundation.dart'
-    show kDebugMode, kProfileMode, ValueListenable;
+    show
+        defaultTargetPlatform,
+        kDebugMode,
+        kIsWeb,
+        kProfileMode,
+        TargetPlatform,
+        ValueListenable;
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+// material_ui 自带一份 GlobalMaterialLocalizations（与 flutter_localizations
+// 同名不同库），hide 掉统一用 flutter_localizations 的官方那份。
+import 'package:material_ui/material_ui.dart' hide GlobalMaterialLocalizations;
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
 import 'package:quick_actions/quick_actions.dart';
 
 import 'core/build_flags.dart';
+import 'core/platform_capabilities.dart';
+import 'core/glass/glass_layer.dart';
+import 'core/glass/glass_localizations.dart';
+import 'core/glass/glass_mode.dart';
+import 'core/glass/glass_style.dart';
 import 'core/layout/adaptive_navigator.dart';
+import 'core/layout/bottom_chrome_frost.dart';
 import 'core/layout/desktop_shell.dart';
 import 'core/layout/ime_collapse.dart';
 import 'core/layout/page_layout.dart';
@@ -22,6 +37,8 @@ import 'core/layout/responsive_layout.dart';
 import 'core/layout/responsive_shell.dart';
 import 'core/layout/tv_shell.dart';
 import 'core/layout/ui_density.dart';
+import 'core/navigation/back_coordinator.dart';
+import 'core/navigation/back_intent.dart';
 import 'core/remote/tv_exit_confirm_dialog.dart';
 import 'core/remote/tv_focus_highlight.dart';
 import 'core/remote/tv_ime_guard.dart';
@@ -34,11 +51,13 @@ import 'core/services/diagnostic_logger.dart';
 import 'core/services/external_media_intent_service.dart';
 import 'core/services/fm_widget_sync.dart';
 import 'core/services/lock_screen_action_service.dart';
+import 'core/services/login_expiry_monitor.dart';
 import 'core/services/lyricon_provider_service.dart';
 import 'core/services/media_notification_service.dart';
 import 'core/services/music_haptics_service.dart';
 import 'core/services/vivo_mix_sync.dart';
 import 'core/services/voice_search_bridge.dart';
+import 'core/services/wallpaper_video.dart';
 import 'core/services/startup_auto_play.dart';
 import 'core/services/windows_fullscreen.dart';
 import 'core/services/windows_taskbar_sync.dart';
@@ -46,9 +65,13 @@ import 'core/theme/app_theme.dart';
 import 'core/theme/motion_constants.dart';
 import 'core/utils/artwork_color_extractor.dart';
 import 'core/utils/app_toast.dart';
+import 'core/widgets/animated_nav_icon.dart';
 import 'core/widgets/app_background.dart';
 import 'core/widgets/desktop_input_layer.dart';
 import 'core/widgets/desktop_playback_keys.dart';
+import 'core/widgets/desktop_snack_host.dart';
+import 'core/widgets/gapless_skip_notice.dart';
+import 'core/widgets/page_reveal_backdrop.dart';
 import 'core/widgets/safe_insets_guard.dart';
 import 'core/widgets/macos_titlebar_insets.dart';
 import 'core/widgets/windows_window_frame.dart';
@@ -94,6 +117,7 @@ import 'modules/player/player_drag_overlay.dart';
 import 'widgets/playlist_cover_hero.dart';
 import 'widgets/player_seek_bar.dart';
 import 'modules/player/player_cover_morph_layer.dart';
+import 'modules/player/cover_morph_prewarm.dart';
 import 'widgets/play_next_flight.dart';
 import 'modules/player/player_cover_shadow.dart';
 import 'modules/player/car_mode_panel.dart';
@@ -106,12 +130,14 @@ import 'modules/launchpad/launchpad_page.dart';
 import 'modules/login/login_page.dart';
 import 'widgets/app_animation.dart';
 import 'modules/onboarding/onboarding_page.dart';
+import 'modules/onboarding/security_notice_page.dart';
 import 'modules/onboarding/user_agreement_page.dart';
 import 'modules/personal_fm/personal_fm_page.dart';
 import 'modules/audiobook/audiobook_page.dart';
 import 'modules/recognition/song_recognition_page.dart';
 import 'modules/scene/scene_page.dart';
 import 'modules/channel/channel_page.dart';
+import 'modules/channel/radio_page.dart';
 import 'modules/sheet/sheet_square_page.dart';
 import 'providers/dlna_provider.dart';
 import 'providers/favorites_provider.dart';
@@ -154,65 +180,12 @@ const bool _barFormLogEnabled = kDebugMode || kProfileMode;
 /// 结束任务回桌面。两处调用共用同一个通道名，避免字符串漂移。
 const MethodChannel _taskChannel = MethodChannel('com.md3music.md3music/task');
 
-/// 主页（`/`）专用的 [MaterialPageRoute] 子类。
-///
-/// 重写 [buildTransitions]：当 FullPlayer 在栈顶（[playerExpansion] > 0.5）
-/// 且 [secondaryAnimation] 驱动时，让 _MainLayout 向上偏移 15% + 淡出
-/// （Apple Music 经典效果）；其他路由 push 时走默认 transitions。
-///
-/// 通过全局 [playerExpansion] 限制只对 FullPlayer 生效，
-/// 避免 /search /settings /playlist 等也触发 up-fade。
-class _UpFadeMainRoute<T> extends MaterialPageRoute<T> {
-  _UpFadeMainRoute({required super.builder});
-
-  @override
-  Widget buildTransitions(
-    BuildContext context,
-    Animation<double> animation,
-    Animation<double> secondaryAnimation,
-    Widget child,
-  ) {
-    // 入场动画走默认（_MainLayout 是 initialRoute，入场无动画）
-    // 离场动画（被覆盖）：监听 playerExpansion，> 0.5 时 up-fade，否则默认
-    return AnimatedBuilder(
-      animation: Listenable.merge([secondaryAnimation, playerExpansion]),
-      builder: (context, _) {
-        if (playerExpansion.value <= 0.5) {
-          return super.buildTransitions(
-            context,
-            animation,
-            secondaryAnimation,
-            child,
-          );
-        }
-        // FullPlayer 在栈顶：_MainLayout 向上偏移 15% + 淡出
-        final offset =
-            Tween<Offset>(
-              begin: Offset.zero,
-              end: const Offset(0, -0.15),
-            ).animate(
-              CurvedAnimation(
-                parent: secondaryAnimation,
-                curve: Curves.easeOutCubic,
-              ),
-            );
-        final fade = Tween<double>(begin: 1.0, end: 0.0).animate(
-          CurvedAnimation(
-            parent: secondaryAnimation,
-            curve: Curves.easeOutCubic,
-          ),
-        );
-        return FadeTransition(
-          opacity: fade,
-          child: SlideTransition(position: offset, child: child),
-        );
-      },
-    );
-  }
-}
-
 class MyApp extends StatelessWidget {
   final bool showOnboarding;
+
+  /// 首启第一屏：安全提示（账号登录加密说明 + 下载渠道警示）。
+  /// 排在 [showUserAgreement] 之前，两者各有独立的已读标记。
+  final bool showSecurityNotice;
   final bool showUserAgreement;
   final bool initialUseBackgroundImage;
   /// 主题模式的启动播种值：null = 从未持久化，保持 ThemeProvider 初值 ThemeMode.system。
@@ -225,8 +198,9 @@ class MyApp extends StatelessWidget {
   const MyApp({
     super.key,
     this.showOnboarding = false,
+    this.showSecurityNotice = false,
     this.showUserAgreement = false,
-    this.initialUseBackgroundImage = false,
+    this.initialUseBackgroundImage = true,
     this.initialThemeMode,
     this.extraProviders,
   });
@@ -364,6 +338,7 @@ class MyApp extends StatelessWidget {
       child: DesktopInputLayer(
         child: _AppView(
           showOnboarding: showOnboarding,
+          showSecurityNotice: showSecurityNotice,
           showUserAgreement: showUserAgreement,
         ),
       ),
@@ -373,9 +348,14 @@ class MyApp extends StatelessWidget {
 
 class _AppView extends StatefulWidget {
   final bool showOnboarding;
+  final bool showSecurityNotice;
   final bool showUserAgreement;
 
-  const _AppView({this.showOnboarding = false, this.showUserAgreement = false});
+  const _AppView({
+    this.showOnboarding = false,
+    this.showSecurityNotice = false,
+    this.showUserAgreement = false,
+  });
 
   @override
   State<_AppView> createState() => _AppViewState();
@@ -408,9 +388,27 @@ class _AppViewState extends State<_AppView> {
   VoidCallback? _windowsF11Dispose;
   Timer? _windowsUpdateStartupTimer;
 
+  /// 全局唯一的预测性返回协调器（整个应用生命周期只有一个观察者）。
+  late final BackCoordinator _backCoordinator;
+
+  /// 只在 Android 非 TV、总开关开启时接管预测手势；关闭时完全回退既有路径。
+  bool _predictiveBackRuntimeEnabled() {
+    return !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        !kTvBuild &&
+        kPredictiveBackEnabled.value;
+  }
+
   @override
   void initState() {
     super.initState();
+    _backCoordinator = BackCoordinator(
+      isEnabled: _predictiveBackRuntimeEnabled,
+    )..attach();
+    // 启动时若预测性返回已处于开启态（或测试预置），立刻同步禁用自定义背景。
+    context.read<ThemeProvider>().setBackgroundImageSuppressedByPredictiveBack(
+      kPredictiveBackEnabled.value,
+    );
     // 桌面快捷方式由 ShortcutConfigProvider 配置驱动（支持排序+开关），
     // 监听其变更并重新注册 Android 长按应用图标 Shortcut items。
     // 冷启动时 provider 可能尚未异步加载完成，先按默认配置应用一次，
@@ -454,11 +452,15 @@ class _AppViewState extends State<_AppView> {
       unawaited(MediaNotificationService.consumePendingOpenCardLyric().then((pending) {
         if (pending) _openFullPlayerOnLyrics();
       }));
+      // 当前账号登录态后台检查：首帧后开始计时，1 分钟后首次检查，
+      // 确定过期才复用账号过期弹窗（无网络/未知不弹）。
+      LoginExpiryMonitor.instance.attach();
     });
     // 预测性返回 + 封面连贯过渡：两个开关互斥，冷启动一起载入并纠正历史同开的值
     // （裁决见 resolveCoverBackExclusivity，封面连贯过渡优先）。
     unawaited(_loadCoverAndBackSwitches());
     kPredictiveBackEnabled.addListener(_onPredictiveBackChanged);
+    kPredictiveBackAnimationStyle.addListener(_onPredictiveBackChanged);
     // Windows：F11 全局快捷键 + 启动时校正全屏状态镜像（原生窗口可能被
     // 上次会话/外部工具改成全屏，标题栏按钮要按真实状态显示）。
     _windowsF11Dispose = installWindowsF11Handler(
@@ -469,6 +471,7 @@ class _AppViewState extends State<_AppView> {
     }
     if (Platform.isWindows &&
         !widget.showOnboarding &&
+        !widget.showSecurityNotice &&
         !widget.showUserAgreement) {
       _windowsUpdateStartupTimer = Timer(
         const Duration(seconds: 1),
@@ -590,10 +593,18 @@ class _AppViewState extends State<_AppView> {
   }
 
   /// 切歌回调：当前歌曲封面 url 变化时异步提取主色并注入 ThemeProvider。
+  ///
+  /// **仅在「封面动态取色」开启时提取**（[ThemeProvider.useCoverSeedColor]）：
+  /// 该开关关闭时 `effectiveSeedColor` 优先级链根本不会消费封面色（回落到
+  /// 系统壁纸色/手动色），而 palette 量化整段跑在主 isolate 上——每首歌一次
+  /// 的中位数切分 + 像素直方图实测可把事件循环拖住几十~上百毫秒，与「新歌起播
+  /// 时阻塞 UI」的时间点精确重合。开关开启的用户行为与此前完全一致（异步、
+  /// 过过期校验照旧）。
   Future<void> _onPlayerChanged() async {
     final url = context.read<PlayerProvider>().currentSong?.artworkUri;
     if (url == null || url == _lastCoverUrl) return;
     _lastCoverUrl = url;
+    if (!context.read<ThemeProvider>().useCoverSeedColor) return;
     final color = await ArtworkColorExtractor.extract(url);
     // 过期校验：提取期间已切歌则丢弃结果（参考 AM 歌词动态取色模式）
     if (context.read<PlayerProvider>().currentSong?.artworkUri != url) return;
@@ -626,13 +637,20 @@ class _AppViewState extends State<_AppView> {
     }
     if (path == _lastBackgroundPath) return;
     _lastBackgroundPath = path;
+    // 视频壁纸不做莫奈取色：把整个 mp4 读成字节喂给 PaletteGenerator 既无意义
+    // 又会白白吃掉几十上百 MB 内存，直接清空取色结果回落到后续级别。
+    if (WallpaperVideo.isVideoPath(path)) {
+      themeProvider.setBackgroundSeedColor(null);
+      return;
+    }
     final color = await ArtworkColorExtractor.extract('file://$path');
     // 过期校验：提取期间背景图已更换/清除则丢弃结果
     if (context.read<ThemeProvider>().backgroundImagePath != path) return;
     context.read<ThemeProvider>().setBackgroundSeedColor(color);
   }
 
-  /// 冷启动一起载入两个互斥开关：预测性返回（写 [kPredictiveBackEnabled]，主题据此
+  /// 冷启动一起载入互斥开关与预测性返回动画风格：预测性返回（写
+  /// [kPredictiveBackEnabled] / [kPredictiveBackAnimationStyle]，主题据此
   /// 切 pageTransitionsTheme）与封面连贯过渡（写 [kPlaylistCoverTransitionEnabled]，
   /// `PlaylistCoverHero` 读它决定是否起飞）。
   ///
@@ -641,10 +659,12 @@ class _AppViewState extends State<_AppView> {
   /// 互斥后的状态，不会出现「两个都开着但其中一个实际没生效」。
   Future<void> _loadCoverAndBackSwitches() async {
     final repo = SettingsRepository();
-    final results = await Future.wait([
+    final styleFuture = repo.getPredictiveBackAnimation();
+    final results = await Future.wait<bool>([
       repo.getPredictiveBackEnabled(),
       repo.getPlaylistCoverTransitionEnabled(),
     ]);
+    final style = await styleFuture;
     final resolved = resolveCoverBackExclusivity(
       coverTransition: results[1],
       predictiveBack: results[0],
@@ -655,14 +675,22 @@ class _AppViewState extends State<_AppView> {
     if (kPredictiveBackEnabled.value != resolved.predictiveBack) {
       kPredictiveBackEnabled.value = resolved.predictiveBack;
     }
+    if (kPredictiveBackAnimationStyle.value != style) {
+      kPredictiveBackAnimationStyle.value = style;
+    }
     if (kPlaylistCoverTransitionEnabled.value != resolved.coverTransition) {
       kPlaylistCoverTransitionEnabled.value = resolved.coverTransition;
     }
   }
 
-  /// 预测性返回开关变化 → 重建 MaterialApp（换 pageTransitionsTheme）。
+  /// 预测性返回开关变化 → 重建 MaterialApp（换 pageTransitionsTheme），并同步
+  /// 禁用/恢复自定义背景。
   void _onPredictiveBackChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    context.read<ThemeProvider>().setBackgroundImageSuppressedByPredictiveBack(
+      kPredictiveBackEnabled.value,
+    );
+    setState(() {});
   }
 
   /// TV 返回键收口：能 pop 则 pop（返回 true 表示已消费）；
@@ -841,6 +869,7 @@ class _AppViewState extends State<_AppView> {
 
   @override
   void dispose() {
+    _backCoordinator.dispose();
     _windowsUpdateStartupTimer?.cancel();
     _windowsF11Dispose?.call();
     _windowsF11Dispose = null;
@@ -852,10 +881,12 @@ class _AppViewState extends State<_AppView> {
     VivoMixSync.instance.dispose();
     // v66：语音点歌回调一并摘除（旧 State 的闭包不得滞留）。
     VoiceSearchBridge.instance.dispose();
+    LoginExpiryMonitor.instance.detach();
     _shortcutConfig?.removeListener(_applyDesktopShortcuts);
     _playerProvider?.removeListener(_onPlayerChanged);
     _backgroundThemeProvider?.removeListener(_onBackgroundChanged);
     kPredictiveBackEnabled.removeListener(_onPredictiveBackChanged);
+    kPredictiveBackAnimationStyle.removeListener(_onPredictiveBackChanged);
     WindowsTaskbarSync.instance.detach();
     super.dispose();
   }
@@ -884,10 +915,24 @@ class _AppViewState extends State<_AppView> {
     // bundled/custom 模式为对应字体名。加载失败时降级为 null。
     final fontFamily = themeProvider.effectiveFontFamily;
     final predictiveBack = kPredictiveBackEnabled.value;
+    final predictiveBackStyle = kPredictiveBackAnimationStyle.value;
 
-    return MaterialApp(
+    return BackCoordinatorScope(
+      coordinator: _backCoordinator,
+      child: MaterialApp(
       title: 'MD3Music',
       debugShowCheckedModeBanner: false,
+      // prism（液态玻璃）组件自带文案（搜索框 / 上下文菜单等）必须能取到
+      // UiLocalizations，否则会 assert。Material / Widgets 本地化显式补全：
+      // 自定义 delegates 列表会**替换** MaterialApp 的默认委托（不是合并），
+      // 缺了它们 framework 弹层（时间/日期选择器等）文案回退英文且可能 assert。
+      // locale 钉 zh：应用为纯中文，framework 文案不随系统语言变英文。
+      localizationsDelegates: const [
+        GlassUiLocalizations.delegate,
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+      ],
+      locale: const Locale('zh'),
       // 同时传 theme 和 darkTheme，并根据 ThemeProvider.effectiveSeedColor
       // 动态生成（支持「莫奈色」开关切换系统主色）。
       // darkTheme 额外接收 useOledBlack 开关，开启时 surface 系列覆盖为纯黑。
@@ -902,6 +947,8 @@ class _AppViewState extends State<_AppView> {
           emphasized: themeProvider.emphasizedTypographyEnabled,
           labelBehavior: themeProvider.navLabelBehavior,
           predictiveBack: predictiveBack,
+          predictiveBackStyle: predictiveBackStyle,
+          schemeVariant: themeProvider.colorSchemeVariant,
         ),
         themeProvider,
       ),
@@ -914,6 +961,8 @@ class _AppViewState extends State<_AppView> {
           emphasized: themeProvider.emphasizedTypographyEnabled,
           labelBehavior: themeProvider.navLabelBehavior,
           predictiveBack: predictiveBack,
+          predictiveBackStyle: predictiveBackStyle,
+          schemeVariant: themeProvider.colorSchemeVariant,
         ),
         themeProvider,
       ),
@@ -934,7 +983,7 @@ class _AppViewState extends State<_AppView> {
         // 底部弹层 / 菜单）、DLNA 与拖拽覆盖层都在作用域内。
         // MCP 写操作确认弹窗宿主：覆盖在整棵 App 之上（含全部路由与 Overlay），
         // 外部 AI 触发需要二次确认的写工具时在此弹出裁决对话框。
-        final layout = McpConfirmationDialogHost(
+        final Widget content = McpConfirmationDialogHost(
           child: DisplayScaleScope(
             scale: context.watch<ThemeProvider>().displayScale,
             child: SafeInsetsGuard(
@@ -1009,11 +1058,16 @@ class _AppViewState extends State<_AppView> {
                     // on a null value"（Material.of，诊断日志 2026-10-16 09:40/09:55
                     // 实证），点按被吞掉。根级挂一层 MaterialType.transparency 修复
                     // 这一类崩溃：最近匹配规则下，页面内已有的 Material 完全不受影响。
-                    const Positioned.fill(
+                    Positioned.fill(
                       child: Material(
                         type: MaterialType.transparency,
                         child: Stack(
                           children: [
+                            // Windows 端全局提示（showToast 的 SnackBar 形态）：与其它
+                            // 顶层浮层同处 App 级坐标空间（宿主内部自行下移 32dp 躲开
+                            // 标题栏），与路由无关——页面切换 / pop 后提示照常显示。
+                            // 仅 Windows 挂载，Android / TV / Web 的通知路径不经过这里。
+                            if (Platform.isWindows) const DesktopSnackHost(),
                             DlnaCastingOverlay(),
                             // 底栏形态交叉过渡浮层（一级常驻条 ↔ 二级悬浮胶囊）：挂在
                             // Navigator 之上、`PlayerDragOverlay` **之前** —— 形变层 /
@@ -1024,13 +1078,22 @@ class _AppViewState extends State<_AppView> {
                             // 封面连贯形变层：必须排在 PlayerDragOverlay **之后**，
                             // 否则形变中的封面会被跟手预览页盖住。
                             PlayerCoverMorphLayer(),
+                            // 封面形变飞行层纹理预热的全局宿主：只喂输入/挂监听，
+                            // 不绘制、不占布局（返回 SizedBox.shrink）。放顶层是因为
+                            // 冷启动从未进过播放页也要能预热（mini 条不是常驻挂载）。
+                            const CoverMorphPrewarmHost(),
                             // 歌单封面连贯过渡的 pane 路径飞行层（详情面板嵌套
                             // Navigator 内的 push 没有 HeroController 观察者，框架
                             // Hero 不飞，由该层自绘；根 Navigator 路径走框架 Hero）。
                             PlaylistCoverFlightLayer(),
                             // 「下一首播放」封面跳水动画层：与形变层同处设计像素空间，
-                            // 必须排在最末（球要画在最上面，越过形变层与歌单封面飞行层）。
+                              // 排在封面层之上（球要越过形变层与歌单封面飞行层）。
                             PlayNextFlightLayer(),
+                              // 无缝衔接实际跳过首尾静音后，顶部居中的短暂提示。
+                              // 不接收点击，跨路由显示，也不参与页面布局。
+                              const Positioned.fill(
+                                child: GaplessSkipNoticeOverlay(),
+                              ),
                           ],
                         ),
                       ),
@@ -1041,17 +1104,50 @@ class _AppViewState extends State<_AppView> {
             ),
           ),
         );
-        return Platform.isMacOS ? MacosTitlebarInsets(child: layout) : layout;
+        // 液态玻璃宿主层：只在外层增减 Scope/Host，content 作为 child 传入，
+        // 开关切换不会重建整棵子树。关闭时 GlassLayer 原样返回 content。
+        // 档位（标准/极致/自定义）与自定义覆盖一起订阅：设置页切换或拖动参数时
+        // 即时重建玻璃宿主。自定义档的参数面板在任何档位都能调，数据持久保留，
+        // 仅自定义档生效（非自定义档由 glassPillStyleOf 忽略）。
+        //
+        // 毛玻璃顶栏作用域挂在 Navigator 之上（MaterialApp.builder 的 child 就是
+        // Navigator）：这样 push 到根导航的二级页面（设置 / 歌单 / 详情等）也在
+        // 同一作用域内，开关打开时其顶栏同样走毛玻璃浮顶栏形态。紧凑布局内层
+        // ResponsiveScaffold 还有一层 active=frost 的 Scope 覆盖（沉浸 / 横屏
+        // rail / 常驻条形态以它为准），进入二级页时只看这层全局口径。
+        return ListenableBuilder(
+          listenable: Listenable.merge([
+            kLiquidGlassEnabled,
+            kGlassTier,
+            kGlassStyleOverrides,
+            kBottomChromeBlurEnabled,
+            kSecondaryPlayerEnabled,
+            kDesktopModeEnabled,
+          ]),
+          builder: (context, child) => BottomChromeFrostScope(
+            active: bottomChromeBlurActive,
+            child: GlassLayer(
+              enabled: kLiquidGlassEnabled.value,
+              tier: kGlassTier.value,
+              child: child!,
+            ),
+          ),
+          child: Platform.isMacOS ? MacosTitlebarInsets(child: content) : content,
+        );
       },
       navigatorKey: appNavigatorKey,
       scaffoldMessengerKey: appMessengerKey,
-      // 优先级：未同意协议 → 协议页；否则未完成新手引导 → 引导页；否则主页
-      initialRoute: widget.showUserAgreement
-          ? '/user_agreement'
-          : (widget.showOnboarding ? '/onboarding' : '/'),
+navigatorObservers: [_backCoordinator.registry.rootObserver],
+      // 优先级：未看安全提示 → 安全提示页；未同意协议 → 协议页；
+      // 否则未完成新手引导 → 引导页；否则主页。
+      initialRoute: widget.showSecurityNotice
+          ? '/security_notice'
+          : (widget.showUserAgreement
+                ? '/user_agreement'
+                : (widget.showOnboarding ? '/onboarding' : '/')),
       routes: {
-        // '/' 不在 routes 注册，改在 onGenerateRoute 用 _UpFadeMainRoute 创建，
-        // 以便 push FullPlayer 时主页面向上淡出（仅 FullPlayer 生效）
+        // '/' 不在 routes 注册，改在 onGenerateRoute 创建（默认转场）。
+        // launcher 式背景缩放由 _MainLayout 内部的内容区包装承担（见 _buildBody）。
         '/search': (_) => const SearchPage(),
         '/library': (_) => const LibraryPage(),
         '/settings': (_) => const SettingsPage(),
@@ -1064,6 +1160,26 @@ class _AppViewState extends State<_AppView> {
         if (settings.name == '/onboarding') {
           return PageRouteBuilder(
             pageBuilder: (_, _, _) => const OnboardingPage(),
+            transitionsBuilder: (_, animation, _, child) {
+              return FadeTransition(opacity: animation, child: child);
+            },
+            transitionDuration: M3ExpressiveMotion.emphasisDuration,
+          );
+        }
+        if (settings.name == '/security_notice') {
+          // 首启第一屏：安全提示。点「下一步」→ 用户协议（未同意过）或直接进
+          // 引导/主页；pushReplacement 保证返回键不会退回本页。
+          return PageRouteBuilder(
+            pageBuilder: (_, _, _) => SecurityNoticePage(
+              isFirstLaunch: true,
+              onAgreed: () {
+                appNavigatorKey.currentState?.pushReplacementNamed(
+                  widget.showUserAgreement
+                      ? '/user_agreement'
+                      : (widget.showOnboarding ? '/onboarding' : '/'),
+                );
+              },
+            ),
             transitionsBuilder: (_, animation, _, child) {
               return FadeTransition(opacity: animation, child: child);
             },
@@ -1090,7 +1206,7 @@ class _AppViewState extends State<_AppView> {
           );
         }
         if (settings.name == '/') {
-          return _UpFadeMainRoute<void>(builder: (_) => const _MainLayout());
+          return MaterialPageRoute<void>(builder: (_) => const _MainLayout());
         }
         if (settings.name == '/playlist') {
           final playlist = settings.arguments as Playlist;
@@ -1103,6 +1219,7 @@ class _AppViewState extends State<_AppView> {
         }
         return null;
       },
+    ),
     );
   }
 
@@ -1317,6 +1434,11 @@ class _MainLayoutState extends State<_MainLayout>
   Future<bool> Function()? _desktopBackHandler;
   bool Function()? _desktopForwardHandler;
 
+  /// 预测性返回解析器：与 [_dispatchBack] 和壳层 `maybePop` 顺序逐条对齐，
+  /// 只读栈状态、不执行动作。仅负责回答“这次返回的真实第一目标”。
+  late final BackIntentResolver _backIntentResolver = _resolveBackIntent;
+  BackCoordinator? _predictiveBackCoordinator;
+
   /// 上一次同步的沉浸状态，避免重复调用 SystemChrome（幂等去重）。
   bool _immersiveSynced = false;
 
@@ -1458,10 +1580,15 @@ class _MainLayoutState extends State<_MainLayout>
   late final Animation<Offset> _exitOffset;
 
   /// 根据 tab id 构建对应页面 Widget。
-  Widget _buildPageForTab(String tabId) {
+  ///
+  /// [activationCount] 是壳层维护的「该 tab 被切到的次数」令牌：每次切到该
+  /// tab 递增，交给 [ContentEntrance.replayToken] —— 令牌变化时重播入场。
+  /// `IndexedStack` 保活让已访问过的 tab 不再重建，没有这个令牌，第二次
+  /// 切回就是硬切（issue #279）。
+  Widget _buildPageForTab(String tabId, int activationCount) {
     // 统一在 tab 页外层包 ContentEntrance：向上淡入滑动（400ms, easeOutCubic），
     // 与本地音乐 SongsPage 的入场动画一致。
-    // ContentEntrance 只在首次构建时播放，父组件 rebuild 不会重播。
+    // 首次构建时播放；之后靠 activationCount 令牌在每次切回时重播。
     // 与外层 AnimatedSwitcher 的左右滑动叠加，形成"内容上浮 → 页面滑入"的层次感。
     Widget page;
     switch (tabId) {
@@ -1469,6 +1596,7 @@ class _MainLayoutState extends State<_MainLayout>
         page = LaunchPadPage(
           onTabSelected: _switchToTab,
           onTabEnabled: _enableAndSwitchToTab,
+          onTabUnpinned: _unpinTab,
           onTabOpened: _openTabAsPage,
         );
         break;
@@ -1512,6 +1640,9 @@ class _MainLayoutState extends State<_MainLayout>
       case 'channel':
         page = const ChannelPage();
         break;
+      case 'radio':
+        page = const RadioPage();
+        break;
       case 'sheet':
         page = const SheetSquarePage();
         break;
@@ -1530,18 +1661,32 @@ class _MainLayoutState extends State<_MainLayout>
       default:
         page = const SizedBox.shrink();
     }
-    return ContentEntrance(child: page);
+    return ContentEntrance(
+      // 壳层每次切到该 tab 递增 activationCount：令牌变化即重播入场
+      //（IndexedStack 保活下首次播放后不再重建，见 issue #279）。
+      replayToken: activationCount,
+      child: page,
+    );
   }
 
   /// 根据 tab id 获取对应的 NavigationDestination 图标。
-  /// 不使用 selectedIcon（Flutter 原生内部为硬切，无过渡动画），
-  /// 改由 _AnimatedTabIcon 在选中变化时做缩放弹跳，使切换更生动。
+  ///
+  /// 图标用 [AnimatedNavIcon]：未选中显示描边图标，选中后切到填充图标并播一次
+  /// 入场动效（参考 Mornye 的 BouncingIcon / SlidingIcon / SpinIcon：默认
+  /// bounce；`library` 用 slide；`settings` 用 spin）。胶囊由
+  /// `responsive_layout.dart` 的 `_CapsuleBounce` 负责（两处口径互指，改任一处
+  /// 先看另一处）。
+  ///
+  /// 不使用 NavigationDestination.selectedIcon（Flutter 原生内部是硬切，且
+  /// `ResponsiveScaffold` 的底栏只读 `icon`/`label` 自建 destination）。
+  /// 文字行为由 `NavigationBarThemeData.labelBehavior` 控制；`label` 传真实
+  /// 标题，既用于显示也用于无障碍朗读。
   NavigationDestination _buildDestination(TabItem tab, int index) {
     final isSelected = index == _selectedIndex;
     switch (tab.id) {
       case 'launchpad':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.grid_view_outlined,
             filledIcon: Icons.grid_view,
@@ -1550,7 +1695,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'discover':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.explore_outlined,
             filledIcon: Icons.explore,
@@ -1559,7 +1704,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'coverflow':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.album_outlined,
             filledIcon: Icons.album,
@@ -1568,16 +1713,17 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'library':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.library_music_outlined,
             filledIcon: Icons.library_music,
+            motion: NavIconMotion.slide,
           ),
           label: tab.label,
         );
       case 'favorites':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.favorite_outline,
             filledIcon: Icons.favorite,
@@ -1586,7 +1732,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'fm':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.radio_outlined,
             filledIcon: Icons.radio,
@@ -1595,7 +1741,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'search':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.search_outlined,
             filledIcon: Icons.search,
@@ -1604,7 +1750,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'charts':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.leaderboard_outlined,
             filledIcon: Icons.leaderboard,
@@ -1613,7 +1759,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'ip':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.edit_note_outlined,
             filledIcon: Icons.edit_note,
@@ -1622,7 +1768,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'recognition':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.mic_none_outlined,
             filledIcon: Icons.mic,
@@ -1631,7 +1777,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'audiobook':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.auto_stories_outlined,
             filledIcon: Icons.auto_stories,
@@ -1640,7 +1786,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'scene':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.landscape_outlined,
             filledIcon: Icons.landscape,
@@ -1649,16 +1795,25 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'channel':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.podcasts_outlined,
             filledIcon: Icons.podcasts,
           ),
           label: tab.label,
         );
+      case 'radio':
+        return NavigationDestination(
+          icon: AnimatedNavIcon(
+            selected: isSelected,
+            outlinedIcon: Icons.cell_tower_outlined,
+            filledIcon: Icons.cell_tower,
+          ),
+          label: tab.label,
+        );
       case 'sheet':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.queue_music_outlined,
             filledIcon: Icons.queue_music,
@@ -1667,7 +1822,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'brush':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.swipe_outlined,
             filledIcon: Icons.swipe,
@@ -1676,7 +1831,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'listen_together':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.groups_outlined,
             filledIcon: Icons.groups,
@@ -1685,16 +1840,17 @@ class _MainLayoutState extends State<_MainLayout>
         );
       case 'settings':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.settings_outlined,
             filledIcon: Icons.settings,
+            motion: NavIconMotion.spin,
           ),
           label: tab.label,
         );
       case 'user':
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.person_outlined,
             filledIcon: Icons.person,
@@ -1703,7 +1859,7 @@ class _MainLayoutState extends State<_MainLayout>
         );
       default:
         return NavigationDestination(
-          icon: _AnimatedTabIcon(
+          icon: AnimatedNavIcon(
             selected: isSelected,
             outlinedIcon: Icons.circle_outlined,
             filledIcon: Icons.circle,
@@ -1714,6 +1870,9 @@ class _MainLayoutState extends State<_MainLayout>
   }
 
   NavigationRailDestination _buildRailDestination(TabItem tab) {
+    // 选中态图标同样用 [AnimatedNavIcon]（NavigationRail / 桌面侧栏 / TV 只在选中时
+    // 挂载 selectedIcon，挂载即播一次入场弹跳；动效类型与 [_buildDestination] 一致）。
+    //
     // 横屏侧栏文字跟随设置页「底部导航栏文字」三档：由
     // CompactNavigationRail 按 labelBehavior 决定是否渲染。这里始终传真实标题
     //（与底部 NavigationBar 一致；仅图标模式下文字被隐藏，label 仍用于无障碍朗读）。
@@ -1722,115 +1881,203 @@ class _MainLayoutState extends State<_MainLayout>
       case 'launchpad':
         return NavigationRailDestination(
           icon: const Icon(Icons.grid_view_outlined),
-          selectedIcon: const Icon(Icons.grid_view),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.grid_view_outlined,
+            filledIcon: Icons.grid_view,
+          ),
           label: label,
         );
       case 'discover':
         return NavigationRailDestination(
           icon: const Icon(Icons.explore_outlined),
-          selectedIcon: const Icon(Icons.explore),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.explore_outlined,
+            filledIcon: Icons.explore,
+          ),
           label: label,
         );
       case 'coverflow':
         return NavigationRailDestination(
           icon: const Icon(Icons.album_outlined),
-          selectedIcon: const Icon(Icons.album),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.album_outlined,
+            filledIcon: Icons.album,
+          ),
           label: label,
         );
       case 'library':
         return NavigationRailDestination(
           icon: const Icon(Icons.library_music_outlined),
-          selectedIcon: const Icon(Icons.library_music),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.library_music_outlined,
+            filledIcon: Icons.library_music,
+            motion: NavIconMotion.slide,
+          ),
           label: label,
         );
       case 'favorites':
         return NavigationRailDestination(
           icon: const Icon(Icons.favorite_outline),
-          selectedIcon: const Icon(Icons.favorite),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.favorite_outline,
+            filledIcon: Icons.favorite,
+          ),
           label: label,
         );
       case 'fm':
         return NavigationRailDestination(
           icon: const Icon(Icons.radio_outlined),
-          selectedIcon: const Icon(Icons.radio),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.radio_outlined,
+            filledIcon: Icons.radio,
+          ),
           label: label,
         );
       case 'search':
         return NavigationRailDestination(
           icon: const Icon(Icons.search_outlined),
-          selectedIcon: const Icon(Icons.search),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.search_outlined,
+            filledIcon: Icons.search,
+          ),
           label: label,
         );
       case 'charts':
         return NavigationRailDestination(
           icon: const Icon(Icons.leaderboard_outlined),
-          selectedIcon: const Icon(Icons.leaderboard),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.leaderboard_outlined,
+            filledIcon: Icons.leaderboard,
+          ),
           label: label,
         );
       case 'ip':
         return NavigationRailDestination(
           icon: const Icon(Icons.edit_note_outlined),
-          selectedIcon: const Icon(Icons.edit_note),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.edit_note_outlined,
+            filledIcon: Icons.edit_note,
+          ),
           label: label,
         );
       case 'recognition':
         return NavigationRailDestination(
           icon: const Icon(Icons.mic_none_outlined),
-          selectedIcon: const Icon(Icons.mic),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.mic_none_outlined,
+            filledIcon: Icons.mic,
+          ),
           label: label,
         );
       case 'audiobook':
         return NavigationRailDestination(
           icon: const Icon(Icons.auto_stories_outlined),
-          selectedIcon: const Icon(Icons.auto_stories),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.auto_stories_outlined,
+            filledIcon: Icons.auto_stories,
+          ),
           label: label,
         );
       case 'scene':
         return NavigationRailDestination(
           icon: const Icon(Icons.landscape_outlined),
-          selectedIcon: const Icon(Icons.landscape),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.landscape_outlined,
+            filledIcon: Icons.landscape,
+          ),
           label: label,
         );
       case 'channel':
         return NavigationRailDestination(
           icon: const Icon(Icons.podcasts_outlined),
-          selectedIcon: const Icon(Icons.podcasts),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.podcasts_outlined,
+            filledIcon: Icons.podcasts,
+          ),
+          label: label,
+        );
+      case 'radio':
+        return NavigationRailDestination(
+          icon: const Icon(Icons.cell_tower_outlined),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.cell_tower_outlined,
+            filledIcon: Icons.cell_tower,
+          ),
           label: label,
         );
       case 'sheet':
         return NavigationRailDestination(
           icon: const Icon(Icons.queue_music_outlined),
-          selectedIcon: const Icon(Icons.queue_music),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.queue_music_outlined,
+            filledIcon: Icons.queue_music,
+          ),
           label: label,
         );
       case 'brush':
         return NavigationRailDestination(
           icon: const Icon(Icons.swipe_outlined),
-          selectedIcon: const Icon(Icons.swipe),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.swipe_outlined,
+            filledIcon: Icons.swipe,
+          ),
           label: label,
         );
       case 'listen_together':
         return NavigationRailDestination(
           icon: const Icon(Icons.groups_outlined),
-          selectedIcon: const Icon(Icons.groups),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.groups_outlined,
+            filledIcon: Icons.groups,
+          ),
           label: label,
         );
       case 'settings':
         return NavigationRailDestination(
           icon: const Icon(Icons.settings_outlined),
-          selectedIcon: const Icon(Icons.settings),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.settings_outlined,
+            filledIcon: Icons.settings,
+            motion: NavIconMotion.spin,
+          ),
           label: label,
         );
       case 'user':
         return NavigationRailDestination(
           icon: const Icon(Icons.person_outlined),
-          selectedIcon: const Icon(Icons.person),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.person_outlined,
+            filledIcon: Icons.person,
+          ),
           label: label,
         );
       default:
         return NavigationRailDestination(
           icon: const Icon(Icons.circle_outlined),
-          selectedIcon: const Icon(Icons.circle),
+          selectedIcon: AnimatedNavIcon(
+            selected: true,
+            outlinedIcon: Icons.circle_outlined,
+            filledIcon: Icons.circle,
+          ),
           label: label,
         );
     }
@@ -1926,6 +2173,13 @@ class _MainLayoutState extends State<_MainLayout>
         return NavigationDrawerDestination(
           icon: const Icon(Icons.podcasts_outlined),
           selectedIcon: const Icon(Icons.podcasts),
+          // 公开版偏好：侧栏（NavigationRail）也不显示文字，仅图标
+          label: const Text(''),
+        );
+      case 'radio':
+        return NavigationDrawerDestination(
+          icon: const Icon(Icons.cell_tower_outlined),
+          selectedIcon: const Icon(Icons.cell_tower),
           // 公开版偏好：侧栏（NavigationRail）也不显示文字，仅图标
           label: const Text(''),
         );
@@ -2148,10 +2402,11 @@ class _MainLayoutState extends State<_MainLayout>
     DesktopInputRouter.backHandler = _desktopBackHandler;
     DesktopInputRouter.forwardHandler = _desktopForwardHandler;
     // 悬浮播放器总开关：启动时载入持久化值（宿主自己订阅，无需本 State 监听）。
-    unawaited(_loadSecondaryPlayerEnabled());
-    // 悬浮播放器的进度指示与一级页面形态：同上，宿主/本 shell 各自订阅。
+    // 液态玻璃总开关必须先载入 —— 玻璃开启时悬浮播放器被强制打开，二者串行
+    // 载入才能保证「玻璃强制值」不被并发的持久化读取覆盖回用户旧设置。
+    unawaited(_loadGlassThenSecondaryPlayer());
+    // 悬浮播放器的进度指示：同上，宿主/本 shell 各自订阅。
     unawaited(_loadSecondaryPlayerProgress());
-    unawaited(_loadSecondaryPlayerOnPrimary());
     // 二级页面（及以后）是否收起底部导航栏：本 State 的 hideNavigation 直接读它，
     // 故需监听切换后重建（与 kDesktopModeEnabled 同模式）。
     kHideNavBarOnSecondaryPages.addListener(_onHideNavBarOnSecondaryChanged);
@@ -2160,6 +2415,17 @@ class _MainLayoutState extends State<_MainLayout>
     // 切换后需重建（与上一条同一模式）。
     kNavBarScrollCollapseEnabled.addListener(_onNavBarScrollCollapseChanged);
     unawaited(_loadNavBarScrollCollapseEnabled());
+    // 播放条下沉为胶囊：与上一条共用同一个回调（两者都只影响
+    // ResponsiveScaffold 的 scrollCollapseEnabled 这一个入参）。
+    kMiniPlayerScrollSinkEnabled.addListener(_onNavBarScrollCollapseChanged);
+    unawaited(_loadMiniPlayerScrollSinkEnabled());
+    // 底部导航栏 + 常驻 MiniPlayer 毛玻璃模糊（默认关）：本 State 的 build 里
+    // 直接读 [bottomChromeBlurActive] 决定是否走毛玻璃底栏，切换后需重建
+    // （与 kHideNavBarOnSecondaryPages 同模式）。液态玻璃 / 悬浮播放器开关也会
+    // 让它进退「生效」，一并监听。
+    kBottomChromeBlurEnabled.addListener(_onBottomChromeFrostChanged);
+    kSecondaryPlayerEnabled.addListener(_onBottomChromeFrostChanged);
+    kLiquidGlassEnabled.addListener(_onBottomChromeFrostChanged);
     // 封面流歌单源：启动时载入持久化值（封面流页自己订阅通知器）。
     unawaited(_loadCoverFlowSource());
     // 悬浮播放器停靠位：启动时载入持久化值；未设置过则按设备形态取默认。
@@ -2214,10 +2480,19 @@ class _MainLayoutState extends State<_MainLayout>
     // 壳层可见性（被不透明路由盖住 = ticker 静音）：交棒窗口只能靠动画状态事件
     // 关闭，静音时那些事件永不产生，见 [_tickerModeNotifier]。
     _listenShellVisibility();
+    // 向全局预测性返回协调器注册本布局的只读目标解析器。
+    final coordinator = BackCoordinatorScope.maybeOf(context);
+    if (!identical(coordinator, _predictiveBackCoordinator)) {
+      _predictiveBackCoordinator?.clearResolver(_backIntentResolver);
+      _predictiveBackCoordinator = coordinator;
+      coordinator?.setResolver(_backIntentResolver);
+    }
   }
 
   @override
   void dispose() {
+    _predictiveBackCoordinator?.clearResolver(_backIntentResolver);
+    _predictiveBackCoordinator = null;
     _exitResetTimer?.cancel();
     _exitController.dispose();
     // 桌面返回/前进出口成对注销：只清自己那一份（identical 校验），避免热重载或
@@ -2250,6 +2525,12 @@ class _MainLayoutState extends State<_MainLayout>
     kNavBarScrollCollapseEnabled.removeListener(
       _onNavBarScrollCollapseChanged,
     );
+    kMiniPlayerScrollSinkEnabled.removeListener(
+      _onNavBarScrollCollapseChanged,
+    );
+    kBottomChromeBlurEnabled.removeListener(_onBottomChromeFrostChanged);
+    kSecondaryPlayerEnabled.removeListener(_onBottomChromeFrostChanged);
+    kLiquidGlassEnabled.removeListener(_onBottomChromeFrostChanged);
     shortcutTabRequest.removeListener(_handleShortcutTabRequest);
     externalMediaRequest.removeListener(_handleExternalMediaRequest);
     WidgetsBinding.instance.removeObserver(this);
@@ -2282,6 +2563,41 @@ class _MainLayoutState extends State<_MainLayout>
     }
   }
 
+  /// 启动时从持久化载入液态玻璃总开关、档位与自定义覆盖，写入全局 notifier。
+  ///
+  /// Android 手机版与 Windows 桌面版读取（TV 不支持玻璃，不显示设置项）。
+  /// 玻璃开关会改变 `MaterialApp.builder` 外层包装，赋值即触发重建。
+  /// 写入顺序固定：档位 → 自定义覆盖 → 总开关 —— 开启那一帧的重建就带着
+  /// 用户上次的档位与参数，不会先按默认画一帧再跳。
+  Future<void> _loadLiquidGlassEnabled() async {
+    if (!kLiquidGlassSupported) return;
+    final repo = SettingsRepository();
+    final enabled = await repo.getLiquidGlassEnabled();
+    final tier = parseGlassTier(await repo.getLiquidGlassQuality());
+    final overrides =
+        GlassStyleOverrides.decode(await repo.getLiquidGlassStyleOverrides());
+    if (!mounted) return;
+    if (kGlassTier.value != tier) {
+      kGlassTier.value = tier;
+    }
+    if (kGlassStyleOverrides.value != overrides) {
+      kGlassStyleOverrides.value = overrides;
+    }
+    if (kLiquidGlassEnabled.value != enabled) setLiquidGlassEnabled(enabled);
+  }
+
+  /// 冷启动串行载入：玻璃开关 → 悬浮播放器总开关 → 一级页面悬浮底栏。
+  ///
+  /// 后两者在玻璃开启时被强制为 true，必须等 [_loadLiquidGlassEnabled]
+  /// 完成后再读持久化，否则并发读取会把强制值覆盖回用户旧设置。
+  Future<void> _loadGlassThenSecondaryPlayer() async {
+    await _loadLiquidGlassEnabled();
+    if (!mounted) return;
+    await _loadSecondaryPlayerEnabled();
+    if (!mounted) return;
+    await _loadSecondaryPlayerOnPrimary();
+  }
+
   /// 启动时从持久化载入悬浮播放器开关，写入全局 [kSecondaryPlayerEnabled]。
   ///
   /// 无需监听运行时变更：SecondaryMiniPlayerHost 自己用 ValueListenableBuilder
@@ -2290,10 +2606,13 @@ class _MainLayoutState extends State<_MainLayout>
   /// TV 构建（kTvBuild）下强制为 false、回落底部常驻播放条：悬浮条本体没有
   /// DpadFocusable 焦点停点，常驻条已有 DpadFocusable + TvPlayerBarFocusBridge。
   /// 只门控写入值，**不回写 prefs**——切回手机版不丢用户设置。
+  /// 液态玻璃开启时强制为 true（玻璃底栏即悬浮条形态）。
   Future<void> _loadSecondaryPlayerEnabled() async {
     final enabled = await SettingsRepository().getSecondaryPlayerEnabled();
     if (!mounted) return;
-    final effective = kTvBuild ? false : enabled;
+    final effective = kTvBuild
+        ? false
+        : (enabled || kLiquidGlassEnabledOrPending);
     if (kSecondaryPlayerEnabled.value != effective) {
       // 冷启动播种：装载写值与用户切换写的是同一个 notifier，但这不是用户动作 ——
       // 形态吸附端点、不播交棒（会诊 D3 的幻影翻转 ②；同 frame 内同步完成）。
@@ -2400,13 +2719,15 @@ class _MainLayoutState extends State<_MainLayout>
 
   /// 启动时从持久化载入「一级页面是否也用悬浮底栏」，写入全局
   /// [kSecondaryPlayerOnPrimaryPages]。本 State 监听它来切换常驻条的承载位置。
+  /// 液态玻璃开启时强制为 true（一级页面也用玻璃悬浮底栏）。
   Future<void> _loadSecondaryPlayerOnPrimary() async {
     final enabled = await SettingsRepository().getSecondaryPlayerOnPrimary();
     if (!mounted) return;
-    if (kSecondaryPlayerOnPrimaryPages.value != enabled) {
+    final effective = enabled || kLiquidGlassEnabledOrPending;
+    if (kSecondaryPlayerOnPrimaryPages.value != effective) {
       // 同 [_loadSecondaryPlayerEnabled]：冷启动播种吸附端点，不播交棒。
       _barFormSeeding = true;
-      kSecondaryPlayerOnPrimaryPages.value = enabled;
+      kSecondaryPlayerOnPrimaryPages.value = effective;
       _barFormSeeding = false;
     }
   }
@@ -2440,6 +2761,34 @@ class _MainLayoutState extends State<_MainLayout>
   void _onNavBarScrollCollapseChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  /// 毛玻璃底栏相关开关（模糊开关 / 悬浮播放器 / 液态玻璃）变化：重建本 State，
+  /// 让 [bottomChromeBlurActive] 的进退即时反映到 ResponsiveScaffold 的
+  /// `bottomChromeLeading` 与 `_buildBody` 的组织方式上。
+  void _onBottomChromeFrostChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  /// 启动时从持久化载入「滚动时播放条下沉为胶囊」，写入全局
+  /// [kMiniPlayerScrollSinkEnabled]（默认 true = 开启）。
+  ///
+  /// **互斥收敛**：与 [kNavBarScrollCollapseEnabled] 不会同时为真。两者都为真只
+  /// 可能来自旧版本遗留的「滚动时收起导航栏」，此时尊重用户显式选择 —— 保留旧
+  /// 开关、把本项置 false（与 main.dart 冷启动播种同一口径）。
+  ///
+  /// 两个开关各自异步载入，这里**直接重读旧开关的持久化值**而不是读全局 notifier
+  /// 的当下值 —— 两个 `unawaited` 载入没有先后保证，读 notifier 会撞竞态。
+  Future<void> _loadMiniPlayerScrollSinkEnabled() async {
+    final SettingsRepository repo = SettingsRepository();
+    final bool navCollapse = await repo.getNavBarScrollCollapseEnabled();
+    final bool enabled = await repo.getMiniPlayerScrollSinkEnabled();
+    if (!mounted) return;
+    final bool effective = navCollapse ? false : enabled;
+    if (kMiniPlayerScrollSinkEnabled.value != effective) {
+      kMiniPlayerScrollSinkEnabled.value = effective;
+    }
   }
 
   /// 启动时从持久化载入封面流歌单源，写入全局 [kCoverFlowSource]。
@@ -2569,6 +2918,17 @@ class _MainLayoutState extends State<_MainLayout>
     _switchToTab(tabId);
   }
 
+  /// LaunchPad 长按取消固定：把已固定的 tab toggle 回隐藏态。
+  /// 不切换 tab——取消固定后仍留在当前页面，该 tab 从底栏消失。
+  void _unpinTab(String tabId) {
+    if (isFullPlayerOnTop) return;
+    final tabConfig = context.read<TabConfigProvider>();
+    if (!tabConfig.hiddenTabs.contains(tabId)) {
+      // ignore: discarded_futures
+      tabConfig.toggleTabVisibility(tabId);
+    }
+  }
+
   /// LaunchPad 点击隐藏 tab：以二级页面路由打开对应功能页（不切换主 tab）。
   /// 推到当前 tab 的中央栈（内层 Navigator），深度观察者上报二级态 → 底栏播放
   /// 收起动画；壳层不在（桌面布局 / 首帧前）时回退根 Navigator 直接覆盖。
@@ -2632,6 +2992,9 @@ class _MainLayoutState extends State<_MainLayout>
         break;
       case 'channel':
         page = const ChannelPage();
+        break;
+      case 'radio':
+        page = const RadioPage();
         break;
       case 'sheet':
         page = const SheetSquarePage();
@@ -2881,10 +3244,26 @@ class _MainLayoutState extends State<_MainLayout>
     // 带底部导航栏的 compact 布局；页面按整屏高度布局的底部就被底栏槽位遮住。
     // 只在横屏 + 侧边面板（非底部布局）时让形态判定回到整屏宽度。
     final carMode = context.watch<CarModeProvider>();
-    final keepLandscapeRail =
-        carMode.active &&
-        !carMode.useBottomLayout &&
+    final isLandscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
+    final keepLandscapeRail =
+        carMode.active && !carMode.useBottomLayout && isLandscape;
+    // 窄 rail 只服务手机横屏；Windows/Pad/车机与 TV 保持原尺寸。Pad 判定
+    // 包含用户手动指定，车机则同时覆盖自动识别，避免大屏被宽度误判为手机。
+    final deviceType = context.select<DeviceProvider, DeviceType>(
+      (provider) => provider.deviceType,
+    );
+    final railWidthAdjustment = context.select<ThemeProvider, double>(
+      (provider) => provider.railWidthAdjustment,
+    );
+    final compactPhoneRail = shouldUseCompactPhoneRail(
+      isAndroid: isAndroidPlatform,
+      isTv: kTvBuild,
+      isLandscape: isLandscape,
+      isPad: isPadLayout(context),
+      deviceType: deviceType,
+      carModeActive: carMode.active,
+    );
 
     // 安全守卫：如果当前选中索引超出可见 tab 范围，重置到最后一个
     if (_selectedIndex >= visibleTabs.length) {
@@ -2913,6 +3292,10 @@ class _MainLayoutState extends State<_MainLayout>
         MediaQuery.orientationOf(context) == Orientation.landscape &&
         kCoverFlowImmersive.value;
     _syncImmersiveMode(immersive);
+    // 毛玻璃底栏（默认关）：只在常驻条形态、非液态玻璃、非桌面外壳、非 TV 下
+    // 生效；生效时把常驻 MiniPlayer 交给 ResponsiveScaffold 与导航栏合成一条
+    // 模糊栏（见 bottom_chrome_frost.dart）。沉浸态没有常驻条，不启用。
+    final bool frostBottomBar = bottomChromeBlurActive && !immersive;
 
     // 底栏形态目标会随「当前 tab / tab 配置 / 两个形态开关」变化，在帧末统一
     // 重算一次（幂等）。**必须排到帧末**：本 State 是浮层所在 Stack 的
@@ -2923,6 +3306,10 @@ class _MainLayoutState extends State<_MainLayout>
     // / [_onBarFormSettingChanged]），不走这里，避免「目标没变却被当导航」。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      // 发现页由首个区块/终态单独发信号；其余一级页首帧绘制后即可挂载玻璃。
+      if (currentTab.id != 'discover') {
+        markWindowsGlassFirstScreenReady();
+      }
       _syncBarFormTarget();
     });
 
@@ -3023,12 +3410,41 @@ class _MainLayoutState extends State<_MainLayout>
                   hideRailNavigation: immersive || _secondaryPageOnTop,
                   // 主界面纵向滚动时底栏跟手收起（默认关）。开关切换后需重建，
                   // 故与 kHideNavBarOnSecondaryPages 同一模式挂监听。
-                  scrollCollapseEnabled: kNavBarScrollCollapseEnabled.value,
+                  // 旧开关任何形态都生效；「播放条下沉」只在液态玻璃下生效
+                  // （非玻璃的常驻条不参与），两者互斥、区别只在胶囊是否跟着沉。
+                  //
+                  // **二级页面不参与**：滚动收起是为「一级页面内容优先」设计的，
+                  // 二级页要么已经因路由转场把底栏收起（默认），要么按设置保留
+                  // 底栏 —— 无论哪种，都不该再叠一层「上划把 Dock 和胶囊一起推走」
+                  // （用户 2026-12-11：二级页面不需要播放条下沉为胶囊）。判据用
+                  // [_secondaryPageOnTop]（路由深度，与「是否隐藏底栏」设置无关），
+                  // 二级页稳定后即关掉；返回一级页时它翻转、滚动收起恢复。
+                  scrollCollapseEnabled:
+                      !_secondaryPageOnTop &&
+                      (kNavBarScrollCollapseEnabled.value ||
+                          (kLiquidGlassSupported &&
+                              kLiquidGlassEnabled.value &&
+                              kMiniPlayerScrollSinkEnabled.value)),
                   useFullWidthForBreakpoint: keepLandscapeRail,
+                  compactPhoneRail: compactPhoneRail,
+                  railWidthAdjustment: railWidthAdjustment,
                   // 车机模式隐藏了 MiniPlayer，rail 布局必须自己让出底部
                   // 系统 Taskbar（平板横屏）的 inset，否则列表底部被盖住。
                   reserveBottomInRail: keepLandscapeRail,
-                  body: _buildBody(context, visibleTabs, immersive),
+                  // 玻璃宽屏同排：Dock 要让出左侧一段给悬浮胶囊，先告诉壳层
+                  // 「此刻到底有没有胶囊」（无歌 / 车机 / 悬浮开关关 → 没有，
+                  // Dock 独占一行居中，不留半行空白）。见 glass_wide_row.dart。
+                  glassWideRowCapsulePresent: _glassRowCapsulePresent(immersive),
+                  body: _buildBody(
+                    context,
+                    visibleTabs,
+                    immersive,
+                    // 毛玻璃底栏：body 只剩页面本体，常驻 MiniPlayer 经
+                    // bottomChromeLeading 交给壳层与导航栏合并（见下方注释）。
+                    frost: frostBottomBar,
+                  ),
+                  bottomChromeLeading:
+                      frostBottomBar ? _buildResidentMiniPlayer() : null,
                 ),
         ),
       ),
@@ -3085,6 +3501,133 @@ class _MainLayoutState extends State<_MainLayout>
   /// [_onBackPressedForExit] —— 那条路经 `showToast`，而 Windows 的 Toast 是原生
   /// `MessageBoxW` 模态框（见 `windows/runner/flutter_window.cpp`），用户在输入框
   /// 或菜单里按 Esc 不该被模态框打断。返回 true = 本次返回已被消费。
+  /// 预测性返回目标解析（只读）：与 [_dispatchBack] 顺序对齐，第一原则是
+  /// “栈顶拦截优先、绝不穿透”。解析不出可预览路由时返回非 Pop 意图，预测手势
+  /// 不接管，松手仍由框架回退普通返回。
+  /// 解析某条栈顶路由的预测返回目标：
+  /// 1. 页面自带双栏（[TwoPanePage]）且详情栈非空 → 先驱动详情栈顶；
+  /// 2. 路由本身可预测 pop → 驱动该路由；
+  /// 3. 路由因 `PopScope(canPop:false)` 拦截，但注册了页面内状态预测目标
+  ///    （如设置页二/三级）→ 交给状态目标自行渲染跟手预览。
+  BackIntent _intentForRouteStack(
+    Route<dynamic>? top,
+    NavigatorState? navigator, {
+    required bool routeCanPop,
+  }) {
+    if (top == null || navigator == null) {
+      return const StateBackIntent('empty-stack');
+    }
+    final coordinator = _predictiveBackCoordinator;
+    final paneDetail = coordinator?.registry.paneDetailFor(top);
+    if (paneDetail != null) {
+      final detailTop = paneDetail.topRoute();
+      final detailNav = paneDetail.navigator();
+      if (detailTop != null && !detailTop.isFirst) {
+        return intentForTopRoute(detailTop, detailNav);
+      }
+    }
+    if (routeCanPop) {
+      final intent = intentForTopRoute(top, navigator);
+      if (intent is PopRouteIntent) return intent;
+    }
+    final stateTarget = coordinator?.registry.stateBackFor(top);
+    if (stateTarget != null && stateTarget.canPredictStateBack) {
+      return StatePredictiveBackIntent(target: stateTarget);
+    }
+    return routeCanPop
+        ? intentForTopRoute(top, navigator)
+        : const StateBackIntent('route-blocked');
+  }
+
+  BackIntent _resolveBackIntent() {
+    if (!mounted) return const NoneIntent();
+    // 1) 全局瞬时层：拖拽播放器展开态先收起（无背后路由，不造假预览）。
+    if (playerDragActive.value) {
+      return const StateBackIntent('player-drag');
+    }
+    // 2) 根 Navigator 栈顶：弹层 / 二级页优先于壳层；被 PopScope 拦截时停在
+    //    栈顶，绝不穿透到下面的 tab/详情栈。
+    final NavigatorState? rootNav = appNavigatorKey.currentState;
+    final rootTop = _predictiveBackCoordinator?.registry.rootTopRoute;
+    if (rootNav != null && rootTop != null && !rootTop.isFirst) {
+      return _intentForRouteStack(rootTop, rootNav, routeCanPop: true);
+    }
+    final tabs = context.read<TabConfigProvider>().visibleTabs;
+    final bool desktop = isDesktopLayout(context);
+    // 3) 当前生效壳层：严格保持各壳现有 maybePop 顺序。
+    if (desktop) {
+      final shell = _desktopShellKey.currentState;
+      if (shell != null) {
+        // 桌面壳：详情面板栈 → 中央栈。
+        final detailTop = shell.activeDetailTopRoute;
+        final detailNav = shell.activeDetailNavigator;
+        if (detailTop != null && !detailTop.isFirst) {
+          return _intentForRouteStack(
+            detailTop,
+            detailNav,
+            routeCanPop: detailNav?.canPop() ?? false,
+          );
+        }
+        final centralTop = shell.activeCentralTopRoute;
+        final centralNav = shell.activeCentralNavigator;
+        if (centralTop != null) {
+          final intent = _intentForRouteStack(
+            centralTop,
+            centralNav,
+            routeCanPop: centralNav?.canPop() ?? false,
+          );
+          if (intent is PopRouteIntent ||
+              intent is StatePredictiveBackIntent) {
+            return intent;
+          }
+          return const StateBackIntent('central-root-state');
+        }
+      }
+    } else {
+      final shell = _responsiveShellKey.currentState;
+      if (shell != null) {
+        final centralNav = shell.activeTabNavigator;
+        final centralTop = shell.activeTabTopRoute;
+        // 响应式壳三段式：中央栈可 pop → 详情栈 → 中央栈根路由（PopScope 状态）。
+        if (centralNav != null && centralNav.canPop()) {
+          return _intentForRouteStack(
+            centralTop,
+            centralNav,
+            routeCanPop: true,
+          );
+        }
+        final detailNav = shell.activeDetailNavigator;
+        final detailTop = shell.activeDetailTopRoute;
+        if (detailNav != null && detailNav.canPop()) {
+          return _intentForRouteStack(
+            detailTop,
+            detailNav,
+            routeCanPop: true,
+          );
+        }
+        if (centralTop != null) {
+          final intent = _intentForRouteStack(
+            centralTop,
+            centralNav,
+            routeCanPop: false,
+          );
+          if (intent is StatePredictiveBackIntent) return intent;
+          return const StateBackIntent('central-root-state');
+        }
+      }
+    }
+    // 4) 壳层状态：封面流沉浸 → 非首页回首页 → 根级退出。
+    if (_immersiveActive(tabs)) {
+      return const StateBackIntent('coverflow-immersive');
+    }
+    if (_selectedIndex != 0) {
+      return const StateBackIntent('tab-to-home');
+    }
+    return const ExitIntent(canExit: true);
+  }
+
+  /// 普通返回命令式执行器：拖拽展开收起 / 根栈 / 壳层 / 沉浸 / 回首页 / 退出。
+  /// 返回 true = 本次返回已被消费。
   Future<bool> _dispatchBack({required bool allowExitAtRoot}) async {
     // 上滑拖拽展开中：返回键先收起覆盖层，回到 MiniPlayer。
     if (playerDragActive.value) {
@@ -3158,6 +3701,25 @@ class _MainLayoutState extends State<_MainLayout>
     setState(() => _secondaryPageOnTop = secondary);
     // 与底栏收起同一帧驱动常驻条动画（设置页开在栈顶时一起沉底）。
     _syncMiniPlayerHide();
+  }
+
+  /// 玻璃宽屏同排：当前是否真的会渲染悬浮胶囊（决定 Dock 要不要让出左侧一段）。
+  ///
+  /// 三项与宿主的渲染条件同源（`SecondaryMiniPlayerHost._buildHost`）：
+  /// 悬浮形态开关、有正在播放的歌、非车机模式。[immersive]（封面流横屏沉浸）
+  /// 时宿主透传内容、不画胶囊，故一并排除。
+  ///
+  /// 用 `context.select` 建一个**布尔**依赖：只有「有歌 ↔ 无歌」翻转时才重建
+  /// 本布局，播放进度 / 歌名变化不触发（AGENTS §10.4.4 的窄依赖口径）。
+  bool _glassRowCapsulePresent(bool immersive) {
+    if (!kSecondaryPlayerEnabled.value || immersive) return false;
+    final bool hasSong = context.select<PlayerProvider, bool>(
+      (p) => p.currentSong != null,
+    );
+    final bool carMode = context.select<CarModeProvider, bool>(
+      (p) => p.enabled,
+    );
+    return hasSong && !carMode;
   }
 
   /// 常驻 MiniPlayer 的收起目标，四项输入任一成立即收起：
@@ -3569,8 +4131,9 @@ class _MainLayoutState extends State<_MainLayout>
   Widget _buildBody(
     BuildContext context,
     List<TabItem> visibleTabs,
-    bool immersive,
-  ) {
+    bool immersive, {
+    bool frost = false,
+  }) {
     // tv: 迷你播放器已移入顶部第一层（tv_shell.dart），底部常驻条与悬浮
     // 宿主整套退场；本地 API 故障只写后台诊断日志并自动重试。
     if (kTvBuild) {
@@ -3593,67 +4156,83 @@ class _MainLayoutState extends State<_MainLayout>
         ],
       );
     }
+    // 页面本体：本地 API 异常只记后台日志，由服务层自动重试。
+    // launcher 式背景：FullPlayer 展开期间内容区整体缩小（跟随拖动距离），
+    // 底栏与常驻 MiniPlayer 不参与——它们有各自的下沉/淡出动画。
+    final Widget pageArea = PageRevealBackdrop(
+      expansion: playerExpansion,
+      child: ResponsiveShell(
+        key: _responsiveShellKey,
+        visibleTabs: visibleTabs,
+        selectedIndex: _selectedIndex,
+        pageBuilder: _buildPageForTab,
+        persistentBarBuilder: (tabId) =>
+            PrimaryPagePersistentBar(tabId: tabId),
+        onSecondaryRouteChanged: _onSecondaryRouteChanged,
+        // 导航时刻的形态信号（见 _onPageRouteEvent 与
+        // ResponsiveShell.onPageRouteEvent 的说明）：底栏收起/常驻条隐藏
+        // 继续走上面那条推迟上报，两者解耦。
+        onPageRouteEvent: _onPageRouteEvent,
+      ),
+    );
     // 主页（一级页面）与二级页面统一由悬浮播放器承载：整段 body 包进宿主后，
-    // 开关开启时底部常驻 MiniPlayer 隐藏（下方 builder），避免两套播放器并存。
-    // 沉浸态（封面流全屏浏览）透传 immersive，宿主不渲染悬浮条，保持全屏无遮挡。
+    // 开关开启时底部常驻 MiniPlayer 隐藏（见 [_buildResidentMiniPlayer]），
+    // 避免两套播放器并存。沉浸态（封面流全屏浏览）透传 immersive，宿主不渲染
+    // 悬浮条，保持全屏无遮挡。
     return SecondaryMiniPlayerHost(
       ownsBottomBar: true,
       immersive: immersive,
       // 宿主按「标题左对齐」判据识别一级页面（不回缩），需要当前 tab id。
       tabId: _currentTabId(visibleTabs),
-      child: Column(
-        children: [
-          // 本地 API 异常只记后台日志，由服务层自动重试。
-          Expanded(
-            child: ResponsiveShell(
-              key: _responsiveShellKey,
-              visibleTabs: visibleTabs,
-              selectedIndex: _selectedIndex,
-              pageBuilder: _buildPageForTab,
-              persistentBarBuilder: (tabId) =>
-                  PrimaryPagePersistentBar(tabId: tabId),
-              onSecondaryRouteChanged: _onSecondaryRouteChanged,
-              // 导航时刻的形态信号（见 _onPageRouteEvent 与
-              // ResponsiveShell.onPageRouteEvent 的说明）：底栏收起/常驻条隐藏
-              // 继续走上面那条推迟上报，两者解耦。
-              onPageRouteEvent: _onPageRouteEvent,
+      // 毛玻璃底栏（`bottom_chrome_frost.dart`）：常驻 MiniPlayer 不在这里占
+      // 一列，改由 `_MainLayoutState` 经 `ResponsiveScaffold.bottomChromeLeading`
+      // 交给壳层与导航栏合成一条模糊栏（页面内容延伸到底栏之下）；本层只交
+      // 页面本体。非毛玻璃形态保持原「页面 + 常驻 MiniPlayer」上下排列。
+      child: frost
+          ? pageArea
+          : Column(
+              children: [
+                Expanded(child: pageArea),
+                // 封面流页横屏沉浸：隐藏 MiniPlayer，实现全屏浏览。
+                // 沉浸下子树直接不挂载（收起动画看不见播放），但目标态仍经
+                // [_residentMiniPlayerHidden] 的沉浸项置位，退出沉浸重新挂载时从
+                // 收起端点反向播放，与底栏同一条 260ms 通道。
+                // 二级路由形态的设置页开在当前 tab 栈顶时，常驻条与底栏同一节奏
+                // 收起/展开（见 [_syncMiniPlayerHide]），沉底式收缩（底边贴住底栏
+                // 槽位、顶缘被裁），与底栏「槽位收缩 + 下沉」同一视觉语言。
+                if (!immersive) _buildResidentMiniPlayer(),
+              ],
             ),
-          ),
-          // 封面流页横屏沉浸：隐藏 MiniPlayer，实现全屏浏览。
-          // 沉浸下子树直接不挂载（收起动画看不见播放），但目标态仍经
-          // [_residentMiniPlayerHidden] 的沉浸项置位，退出沉浸重新挂载时从收起
-          // 端点反向播放，与底栏同一条 260ms 通道。
-          // 二级路由形态的设置页开在当前 tab 栈顶时，常驻条与底栏同一节奏
-          // 收起/展开（见 [_syncMiniPlayerHide]），沉底式收缩（底边贴住底栏
-          // 槽位、顶缘被裁），与底栏「槽位收缩 + 下沉」同一视觉语言。
-          if (!immersive)
-            ListenableBuilder(
-              listenable: kSecondaryPlayerEnabled,
-              builder: (context, _) {
-                // 悬浮播放器形态：常驻条不存在（形态切换保持瞬时，与原行为一致）。
-                if (kSecondaryPlayerEnabled.value) {
-                  return const SizedBox.shrink();
-                }
-                return AnimatedBuilder(
-                  animation: _miniPlayerHide,
-                  builder: (context, child) {
-                    final t = _miniPlayerHide.value;
-                    if (t <= 0) return child!;
-                    if (t >= 1) return const SizedBox.shrink();
-                    return ClipRect(
-                      child: Align(
-                        alignment: Alignment.bottomCenter,
-                        heightFactor: 1 - t,
-                        child: child,
-                      ),
-                    );
-                  },
-                  child: const ImeCollapse(child: MiniPlayer()),
-                );
-              },
-            ),
-        ],
-      ),
+    );
+  }
+
+  /// 常驻 MiniPlayer 子树（含沉浸/隐藏动效），非毛玻璃形态贴在页面下方、
+  /// 毛玻璃形态作为 `ResponsiveScaffold.bottomChromeLeading` 放进底栏顶部。
+  Widget _buildResidentMiniPlayer() {
+    return ListenableBuilder(
+      listenable: kSecondaryPlayerEnabled,
+      builder: (context, _) {
+        // 悬浮播放器形态：常驻条不存在（形态切换保持瞬时，与原行为一致）。
+        if (kSecondaryPlayerEnabled.value) {
+          return const SizedBox.shrink();
+        }
+        return AnimatedBuilder(
+          animation: _miniPlayerHide,
+          builder: (context, child) {
+            final t = _miniPlayerHide.value;
+            if (t <= 0) return child!;
+            if (t >= 1) return const SizedBox.shrink();
+            return ClipRect(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                heightFactor: 1 - t,
+                child: child,
+              ),
+            );
+          },
+          child: const ImeCollapse(child: MiniPlayer()),
+        );
+      },
     );
   }
 
@@ -3682,7 +4261,7 @@ class _MainLayoutState extends State<_MainLayout>
     );
   }
 
-  /// 显示「再按一次返回桌面」提示（系统原生 Toast，非 SnackBar/弹窗）。
+  /// 显示「再按一次返回桌面」提示（Windows 端为页面顶部 SnackBar，其余平台原生 Toast）。
   void _showDoubleBackToast() {
     showToast('再按一次返回桌面');
   }
@@ -3767,50 +4346,4 @@ class _MainLayoutState extends State<_MainLayout>
     _isExiting = false;
   }
 
-}
-
-/// 底部 NavigationBar 的 tab 图标（胶囊由别处画，见下）。
-///
-/// **当前实现**：本类只负责**图标**，胶囊与回弹都在 `responsive_layout.dart` 的
-/// `_CapsuleBounce`（两处口径互指，改任一处先看另一处）。
-/// - 图标：**静态切换** —— [selected] 直接决定取 filled 还是 outlined
-///   （见下方 `build`），不做淡入/位移，也不在弹跳过程中切换；
-/// - 胶囊：`ResponsiveScaffold` 把 `icon` 整个包进 `_CapsuleBounce`，由它画
-///   secondaryContainer 实心 StadiumBorder（64×32，与 M3 原生胶囊同规格），
-///   原生 `NavigationIndicator` 经 `indicatorColor: Colors.transparent` 关掉
-///   —— 原生那条是沿 `easeInOutCubicEmphasized` 的单轴 X 缩放 0.4 → 1.0
-///   （SDK `navigation_bar.dart` 的 `NavigationIndicator.build`，行号随版本漂移
-///   故不写死）；
-/// - 回弹：**只作用于胶囊背景层**的 `Transform.scaleX`（图标保持不动）——
-///   80ms `Curves.easeOutCubic` 拉伸 1 → 1.2，随后由 m3e_core 官方预设
-///   `M3EMotion.standardPopup`（stiffness 1000 / damping 0.6，过冲 ≈9.5%）
-///   弹簧弹回 1.2 → 1.0；一次性 Ticker，收敛即停，无常驻帧；
-/// - 触发：点击（`_handleDestinationSelected`）或 selected false→true
-///   （`_CapsuleBounce.didUpdateWidget`）；背景图模式下胶囊隐藏。
-///
-/// **文字行为**：由 `NavigationBarThemeData.labelBehavior` 控制，跟随用户在
-/// 设置页「底部导航栏文字」的三档选择（始终显示 / 仅当前页 / 始终不显示，
-/// 默认不显示）；`NavigationDestination.label` 传真实标题，既用于显示也用于
-/// 无障碍朗读。
-///
-/// 不使用 NavigationDestination.selectedIcon（Flutter 原生内部是硬切）。
-class _AnimatedTabIcon extends StatelessWidget {
-  /// 类名沿用历史（早期确有动画），现行实现是静态切换，未改名以免牵动全部
-  /// `destinations` 构造点。
-  final bool selected;
-  final IconData outlinedIcon;
-  final IconData filledIcon;
-
-  const _AnimatedTabIcon({
-    required this.selected,
-    required this.outlinedIcon,
-    required this.filledIcon,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // 公开版偏好：底部导航栏图标不做浮动/胶囊动画，直接静态切换，
-    // 简洁、不跳动。
-    return Icon(selected ? filledIcon : outlinedIcon);
-  }
 }

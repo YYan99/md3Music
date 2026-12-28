@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../core/glass/glass_mode.dart';
 import '../core/services/player_frame_driver.dart';
 
 class FadeInUp extends StatefulWidget {
@@ -67,16 +68,24 @@ class _FadeInUpState extends State<FadeInUp>
 /// 内容入场动画：向上淡入滑动，仅在首次创建时播放。
 /// 与 [FadeInUp] 不同，当父组件 rebuild 时不会重播动画，
 /// 适用于 TabBarView 子页面等需要保持动画状态的场景。
+///
+/// [replayToken] 传值后：每次该值变化就重播一次入场动画（0 = 默认仅首次
+/// 创建时播放）。Tab 壳层（IndexedStack 保活，页面 State 常驻不销毁）用它
+/// 给「切回已访问过的 tab」补播入场——否则第二次切回是硬切（issue #279）。
 class ContentEntrance extends StatefulWidget {
   final Widget child;
   final Duration duration;
   final Offset offset;
+
+  /// 重播令牌：值变化时重播入场；0 = 仅首次创建时播放（向后兼容）。
+  final int replayToken;
 
   const ContentEntrance({
     super.key,
     required this.child,
     this.duration = const Duration(milliseconds: 400),
     this.offset = const Offset(0, 0.08),
+    this.replayToken = 0,
   });
 
   @override
@@ -88,10 +97,12 @@ class _ContentEntranceState extends State<ContentEntrance>
   late AnimationController _controller;
   late Animation<double> _opacity;
   late Animation<Offset> _slide;
+  int _lastToken = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastToken = widget.replayToken;
     _controller = AnimationController(
       vsync: this,
       duration: widget.duration,
@@ -106,6 +117,17 @@ class _ContentEntranceState extends State<ContentEntrance>
       CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
     );
     _controller.forward();
+  }
+
+  @override
+  void didUpdateWidget(covariant ContentEntrance oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 重播令牌变化（tab 壳层每次切 tab 递增当前 tab 的计数）→ 重播入场。
+    // 其余 rebuild（主题/设置等）令牌不变，不重播，保持「仅首次播放」语义。
+    if (widget.replayToken != _lastToken) {
+      _lastToken = widget.replayToken;
+      _controller.forward(from: 0);
+    }
   }
 
   @override
@@ -198,7 +220,7 @@ class ShimmerLoading extends StatefulWidget {
 class _ShimmerLoadingState extends State<ShimmerLoading>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   /// 一轮扫光的时长。
-  static const Duration _period = Duration(milliseconds: 1500);
+  static const Duration _period = Duration(milliseconds: 1000);
 
   /// 仅作「进度值容器」：其 Ticker 永不启动（见 [_onTick]），
   /// 帧生产由共享 60fps 节拍限制（AGENTS.md §10.4.1）。
@@ -210,15 +232,38 @@ class _ShimmerLoadingState extends State<ShimmerLoading>
   /// [TickerMode] 是否被关闭（被不透明路由覆盖 / 切走 tab）。
   bool _tickerModeMuted = false;
 
+  /// 系统「减弱动态效果」（与 glass_chrome / prism_ui SkeletonPill 同口径）：
+  /// 为 true 时不挂帧驱动，骨架渲染为静态底色块。
+  bool _reduceMotion = false;
+
   /// App 是否退到后台（引擎不产帧，Timer 空转纯属唤醒浪费）。
   bool _appSuspended = false;
+
+  /// 累计的帧间隔，用于液态玻璃开启时降频推进（见 [_onTick]）。
+  double _accumulatedMs = 0.0;
+
+  /// 液态玻璃开启时，玻璃宿主每帧都要全屏同步抓图 + 模糊；骨架每帧重绘会让
+  /// 捕获指纹失效、把整帧拖进逐帧重抓，视觉上「鱼骨卡住」。此时把扫光推进
+  /// 降到 ~60ms 一拍（阈值取非整数倍，避免退化为整数倍帧率），显著降低捕获压力。
+  static const double _glassThrottleMs = 60.0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    kLiquidGlassEnabled.addListener(_onGlassChanged);
     _controller = AnimationController(vsync: this, duration: _period);
+    // 亮带从容器内可见位置起步：progress=0 时亮带完全在画外，中心要 ~170ms
+    // 才进入容器。走本地服务、加载极快的区块（如概念卡片），骨架常在亮带
+    // 入场前就消失了，只剩灰色外形看不到扫光。从已可见的位置起步，任何
+    // 时长的骨架都能立刻看到高光掠过；骨架存在较久的区块只是少一次空转。
+    _controller.value = 0.35;
     _syncDriver();
+  }
+
+  void _onGlassChanged() {
+    // 切换玻璃时重置累加器，避免沿用一个不完整的间隔。
+    _accumulatedMs = 0.0;
   }
 
   /// 共享 `Timer` 不受 `TickerMode` 约束（§10.3），必须自行同步挂起。
@@ -226,8 +271,10 @@ class _ShimmerLoadingState extends State<ShimmerLoading>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final bool muted = !TickerMode.valuesOf(context).enabled;
-    if (muted == _tickerModeMuted) return;
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (muted == _tickerModeMuted && reduceMotion == _reduceMotion) return;
     _tickerModeMuted = muted;
+    _reduceMotion = reduceMotion;
     _syncDriver();
   }
 
@@ -242,12 +289,13 @@ class _ShimmerLoadingState extends State<ShimmerLoading>
     _syncDriver();
   }
 
-  /// 唯一收口：仅在「可见 + 前台」时挂共享 60fps 节拍（幂等）。
+  /// 唯一收口：仅在「可见 + 前台 + 未开减弱动效」时挂共享 60fps 节拍（幂等）。
   ///
   /// 原实现用 `repeat()`：控制器 Ticker 每帧 scheduleFrame，120Hz 屏上骨架屏
   /// 会让整页保持 120fps（AGENTS.md §10.1.1 / §10.4.1）。
   void _syncDriver() {
-    final bool shouldRun = !_tickerModeMuted && !_appSuspended;
+    final bool shouldRun =
+        !_tickerModeMuted && !_appSuspended && !_reduceMotion;
     if (shouldRun == _driverBound) return;
     if (shouldRun) {
       PlayerFrameDriver.instance.addListener(_onTick);
@@ -258,15 +306,25 @@ class _ShimmerLoadingState extends State<ShimmerLoading>
   }
 
   /// 共享节拍回调：按一轮时长步进进度（0→1 循环）。
+  /// 液态玻璃开启时降频【重绘】但保持扫光总时长不变：累积到阈值才推进一次，
+  /// 一次推进累计的时间，既减轻玻璃捕获层逐帧全屏重抓的压力，又不让扫光变慢。
   void _onTick() {
-    _controller.value = (_controller.value +
-            PlayerFrameDriver.step.inMilliseconds / _period.inMilliseconds) %
-        1.0;
+    final stepMs = PlayerFrameDriver.step.inMilliseconds;
+    double advanceMs = stepMs.toDouble();
+    if (kLiquidGlassEnabledOrPending) {
+      _accumulatedMs += stepMs;
+      if (_accumulatedMs < _glassThrottleMs) return;
+      advanceMs = _accumulatedMs;
+      _accumulatedMs = 0.0;
+    }
+    _controller.value =
+        (_controller.value + advanceMs / _period.inMilliseconds) % 1.0;
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    kLiquidGlassEnabled.removeListener(_onGlassChanged);
     if (_driverBound) {
       PlayerFrameDriver.instance.removeListener(_onTick);
       _driverBound = false;
@@ -287,7 +345,11 @@ class _ShimmerLoadingState extends State<ShimmerLoading>
             _controller.value,
             diagonal: widget.diagonal,
             base: colorScheme.surfaceContainerHighest,
-            highlight: colorScheme.surfaceContainerLow,
+            // 高亮与底色解耦：surfaceBright 是色阶最亮档，浅色 / 深色 /
+            // OLED 纯黑（覆盖只改 Lowest~Highest）三态下都比 Highest 亮，
+            // 扫光恒为"高光掠过"；弃用 surfaceContainerLow——它在深色 /
+            // OLED 下比底色还暗，扫光会反转成暗影。
+            highlight: colorScheme.surfaceBright.withValues(alpha: 0.6),
             radius: widget.radius,
           ),
           child: SizedBox(

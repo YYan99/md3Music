@@ -1,5 +1,6 @@
 package com.md3music.md3music
 
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PictureInPictureParams
@@ -16,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -34,19 +36,10 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import androidx.core.app.NotificationCompat
 import com.md3music.md3music.AudioPlaybackService
 import com.md3music.md3music.FloatingLyricService
 import java.io.File
-
-/// MethodChannel Int 参数的 Number 安全读取。
-///
-/// Dart 的 ARGB 颜色（如 0xFFFF00FF = 4294901751）超出 Int32，经
-/// StandardMessageCodec 到 Java 侧是 **Long**（UINT32 解码为 `& 0xffffffffL`）。
-/// `call.argument<Int>` 对 Long 会 ClassCastException → 返回 null，
-/// putExtra 被静默跳过 —— 这就是「App 设置页改颜色，悬浮窗不同步」的根因
-/// （字号/不透明度等小整数不受影响）。统一按 Number 读再转 Int。
-private fun MethodCall.intArg(key: String): Int? =
-    (argument<Any?>(key) as? Number)?.toInt()
 
 /// 滑块震动的原生闸门，由 Dart 侧 AppHaptics 下发（见 setSliderEnabled）。
 ///
@@ -72,10 +65,17 @@ class MainActivity : FlutterActivity() {
     private val RECOGNITION_CHANNEL = "com.md3music.md3music/floating_recognition"
     private val PIP_CHANNEL = "com.md3music.md3music/pip"
     private val TASK_CHANNEL = "com.md3music.md3music/task"
+    // P0-6: 后台播放可靠性面板：查询通知/电池优化状态，跳转对应系统设置页。
+    private val BACKGROUND_GUARD_CHANNEL = "com.md3music.md3music/background_guard"
+    // MCP 调用结果系统通知：areEnabled / requestPermission / post 三方法。
+    private val MCP_NOTIFY_CHANNEL = "md3music/mcp_notify"
+    private var pendingNotifyPermissionResult: MethodChannel.Result? = null
     private var pendingDesktopLyricAction: String? = null
     private var folderPickerResult: SafeReplyOnceResult? = null
-    private var fontPickerResult: MethodChannel.Result? = null
-    private var backgroundPickerResult: MethodChannel.Result? = null
+    private var fontPickerResult: SafeReplyOnceResult? = null
+    // 字体选择器落盘文件名：全局字体用 user_custom.ttf，歌词分享卡片字体用单独名，避免互相覆盖。
+    private var fontPickerTargetName: String = "user_custom.ttf"
+    private var backgroundPickerResult: SafeReplyOnceResult? = null
     // 悬浮窗识曲 channel：MediaProjection 授权结果等原生→Dart 回调
     private var recognitionChannel: MethodChannel? = null
     // MV 画中画 channel：原生→Dart 回调 onPipModeChanged
@@ -94,24 +94,31 @@ class MainActivity : FlutterActivity() {
     /// （诊断包 android.log 4 次 FATAL，混淆栈 androidx.lifecycle.m.l 即 reply）。
     /// 第一次 reply 的 ROM 时序路径无法静态还原，故统一幂等：重复 reply 静默
     /// 丢弃并留日志，Dart 端拿到的仍是首次结果。
+    ///
+    /// 2026-12-07 车机（issue #277）复现同类崩溃：`request=10000`（字体选择器）
+    /// RESULT_CANCELED 时 `fontPickerResult?.success(null)` 抛
+    /// `Reply already submitted` → 播放中当场闪退。根因是当时只把本包装套给了
+    /// 文件夹选择器，字体/背景图两处仍是裸 `MethodChannel.Result`。三个 picker
+    /// 结果位现已全部改用它，新增 picker 必须同样包一层。
     private class SafeReplyOnceResult(
-        private val origin: MethodChannel.Result
+        private val origin: MethodChannel.Result,
+        private val label: String,
     ) : MethodChannel.Result {
         private val replied = java.util.concurrent.atomic.AtomicBoolean(false)
 
         override fun success(result: Any?) {
             if (replied.compareAndSet(false, true)) origin.success(result)
-            else Log.w("MainActivity", "folder picker 重复 success 已丢弃")
+            else Log.w("MainActivity", "$label 重复 success 已丢弃")
         }
 
         override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
             if (replied.compareAndSet(false, true)) origin.error(errorCode, errorMessage, errorDetails)
-            else Log.w("MainActivity", "folder picker 重复 error 已丢弃")
+            else Log.w("MainActivity", "$label 重复 error 已丢弃")
         }
 
         override fun notImplemented() {
             if (replied.compareAndSet(false, true)) origin.notImplemented()
-            else Log.w("MainActivity", "folder picker 重复 notImplemented 已丢弃")
+            else Log.w("MainActivity", "$label 重复 notImplemented 已丢弃")
         }
     }
 
@@ -120,6 +127,27 @@ class MainActivity : FlutterActivity() {
         private const val FONT_PICKER_REQUEST_CODE = 10000
         private const val RECOGNITION_PROJECTION_REQUEST = 10001
         private const val BACKGROUND_PICKER_REQUEST_CODE = 10002
+        private const val MCP_NOTIFY_PERMISSION_REQUEST = 10003
+        // MCP 调用结果通知渠道 id 与自增通知 id（多条并存可分辨）。
+        private const val MCP_NOTIFY_CHANNEL_ID = "mcp_calls"
+        private var mcpNotifyId = 0
+
+        /**
+         * 桌面图标包：Dart 侧 `app_icon` 通道传的模式 → MainActivity 同包下的 launcher alias 类名。
+         *
+         * 单一数据源。新增一个图标只需三处同步：
+         * 1. 本表加一行；
+         * 2. AndroidManifest.xml 加一段 `<activity-alias>`（enabled=false）；
+         * 3. res 下补 drawable-anydpi-v26/ic_launcher_<mode>.xml + 三个图层资源。
+         * 顺序即设置页的展示顺序，勿随意调整（已保存的模式字符串不受影响）。
+         */
+        private val ICON_ALIASES: Map<String, String> = linkedMapOf(
+            "modern" to "LauncherModernIcon",
+            "legacy" to "LauncherLegacyIcon",
+            "minimal_red_note" to "LauncherMinimalRedNoteIcon",
+            "ink_note" to "LauncherInkNoteIcon",
+            "minimal_green_note" to "LauncherMinimalGreenNoteIcon",
+        )
 
         // 静态引用：让 Service 也能调用 MethodChannel（无 FlutterEngine 缓存时走这里）
         private var cachedEngine: FlutterEngine? = null
@@ -501,23 +529,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** 启用旧版或当前 launcher alias，并关闭另一个，避免桌面出现重复图标。 */
-    private fun setLegacyLauncherIcon(useLegacy: Boolean) {
+    /**
+     * 启用指定 launcher alias，并关闭其余（图标包多选一，映射见 [ICON_ALIASES]）。
+     *
+     * 未知模式直接抛 [IllegalArgumentException]：调用方的 runCatching 会把它转成
+     * ICON_SWITCH_FAILED 回给 Dart，避免"传错值却静默保持旧图标"这种难查的假成功。
+     */
+    private fun setLauncherIcon(mode: String) {
         val classPrefix = MainActivity::class.java.name.substringBeforeLast('.')
-        val modern = ComponentName(this, "$classPrefix.LauncherModernIcon")
-        val legacy = ComponentName(this, "$classPrefix.LauncherLegacyIcon")
-        val selected = if (useLegacy) legacy else modern
-        val disabled = if (useLegacy) modern else legacy
+        val aliases = ICON_ALIASES.mapValues { (_, aliasClass) ->
+            ComponentName(this, "$classPrefix.$aliasClass")
+        }
+        val selected = aliases[mode]
+            ?: throw IllegalArgumentException("未知桌面图标模式: $mode")
         packageManager.setComponentEnabledSetting(
             selected,
             PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
             PackageManager.DONT_KILL_APP,
         )
-        packageManager.setComponentEnabledSetting(
-            disabled,
-            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-            PackageManager.DONT_KILL_APP,
-        )
+        for (alias in aliases.values) {
+            if (alias != selected) {
+                packageManager.setComponentEnabledSetting(
+                    alias,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+        }
     }
 
     /// 复用后台（headless）FlutterEngine：线控耳机「唤醒播放」被拉起时，
@@ -618,13 +656,28 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.md3music.md3music/app_icon")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    // 新接口：mode ∈ ICON_ALIASES 的键（'modern' / 'legacy' / 'ink_note' …）
+                    "setIcon" -> {
+                        val mode = call.arguments as? String
+                        if (mode == null) {
+                            result.error("INVALID_ARGUMENT", "mode 必须为字符串", null)
+                        } else {
+                            runCatching { setLauncherIcon(mode) }
+                                .onSuccess { result.success(null) }
+                                .onFailure {
+                                    result.error("ICON_SWITCH_FAILED", it.message, null)
+                                }
+                        }
+                    }
+                    // 旧接口兼容：布尔开关映射到 modern / legacy
                     "setLegacyIcon" -> {
                         val useLegacy = call.arguments as? Boolean
                         if (useLegacy == null) {
                             result.error("INVALID_ARGUMENT", "enabled 必须为布尔值", null)
                         } else {
-                            runCatching { setLegacyLauncherIcon(useLegacy) }
-                                .onSuccess { result.success(null) }
+                            runCatching {
+                                setLauncherIcon(if (useLegacy) "legacy" else "modern")
+                            }.onSuccess { result.success(null) }
                                 .onFailure {
                                     result.error("ICON_SWITCH_FAILED", it.message, null)
                                 }
@@ -761,6 +814,17 @@ class MainActivity : FlutterActivity() {
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FLOATING_CHANNEL)
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "playerReady" -> {
+                    // P0-3：provideFlutterEngine 复用 headless 引擎时本 handler 会覆盖
+                    // headless 同名通道，补齐其独有的 playerReady / hideNotification，
+                    // 避免覆盖后 Dart 的播放器就绪信号与隐藏通知调用静默丢失。
+                    AudioPlaybackService.markPlayerReady(flutterEngine)
+                    result.success(null)
+                }
+                "hideNotification" -> {
+                    AudioPlaybackService.dispatchHideNotification()
+                    result.success(true)
+                }
                 // MD3Music fork v21 车机卡片：冷启动残留深链在 Dart 侧主动拉取
                 "consumePendingOpenCardLyric" -> {
                     val pending = pendingOpenCardLyric
@@ -797,6 +861,12 @@ class MainActivity : FlutterActivity() {
                         val timeout = Runnable { completeFloatingStart(FloatingLyricService.viewAdded) }
                         pendingFloatingTimeout = timeout
                         floatingHandler.postDelayed(timeout, FLOATING_START_TIMEOUT_MS)
+                        // 初始模式必须在 Service.onCreate/addView 之前就写入。
+                        getSharedPreferences(FloatingLyricService.PREFS_STATUS_NAME, MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(FloatingLyricService.KEY_STATUS_MODE,
+                                call.argument<Boolean>("statusBarMode") ?: false)
+                            .apply()
                         val intent = Intent(this, FloatingLyricService::class.java).apply {
                             action = FloatingLyricService.ACTION_UPDATE_LYRIC
                             putExtra(FloatingLyricService.EXTRA_LYRIC, call.argument<String>("lyric") ?: "")
@@ -812,50 +882,34 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                // P0-3：服务存活时同进程直调 FloatingLyricService（与 headless 通道共用
+                // 逻辑，不再走 Intent + startService）；实例为 null 时高频推词安全丢弃。
                 "updateLyric" -> {
-                    val wordsRaw = call.argument<List<Object>>("words")
-                    val wordsJson = if (wordsRaw != null) {
-                        try {
-                            org.json.JSONArray(wordsRaw).toString()
-                        } catch (e: Exception) {
-                            "[]"
-                        }
-                    } else {
-                        "[]"
-                    }
-                    val intent = Intent(this, FloatingLyricService::class.java).apply {
-                        action = FloatingLyricService.ACTION_UPDATE_LYRIC
-                        putExtra(FloatingLyricService.EXTRA_LYRIC, call.argument<String>("lyric") ?: "")
-                        putExtra(FloatingLyricService.EXTRA_NEXT_LYRIC, call.argument<String>("nextLyric") ?: "")
-                        putExtra(FloatingLyricService.EXTRA_PLACEHOLDER, call.argument<String>("placeholder") ?: "")
-                        putExtra(FloatingLyricService.EXTRA_WORDS, wordsJson)
-                        putExtra(FloatingLyricService.EXTRA_LINE_POSITION,
-                            (call.argument<Number>("positionMs")?.toLong() ?: 0L))
-                    }
-                    startService(intent)
+                    FloatingLyricChannel.applyUpdateLyric(call)
                     result.success(true)
                 }
                 "updateTitle" -> {
-                    val intent = Intent(this, FloatingLyricService::class.java).apply {
-                        action = FloatingLyricService.ACTION_UPDATE_TITLE
-                        putExtra(FloatingLyricService.EXTRA_TITLE, call.argument<String>("title") ?: "")
-                    }
-                    startService(intent)
+                    // 窗口不再使用标题：与 headless 统一为空实现，不再 startService。
                     result.success(true)
                 }
                 "updateProgress" -> {
-                    val intent = Intent(this, FloatingLyricService::class.java).apply {
-                        action = FloatingLyricService.ACTION_UPDATE_PROGRESS
-                        putExtra(FloatingLyricService.EXTRA_POSITION, (call.argument<Number>("position")?.toLong() ?: 0L))
-                        putExtra(FloatingLyricService.EXTRA_DURATION, (call.argument<Number>("duration")?.toLong() ?: 0L))
-                    }
-                    startService(intent)
+                    FloatingLyricChannel.applyUpdateProgress(call)
                     result.success(true)
                 }
                 "stopFloatingLyric" -> {
-                    val intent = Intent(this, FloatingLyricService::class.java).apply { action = FloatingLyricService.ACTION_STOP }
-                    startService(intent)
+                    // 服务存活直接 stopSelf；实例不在时仍发 ACTION_STOP 抵消可能排队中的
+                    // 启动 Intent（startFloatingLyric 后立刻关闭的竞态）。
+                    if (!FloatingLyricChannel.stopRunningService()) {
+                        val intent = Intent(this, FloatingLyricService::class.java).apply {
+                            action = FloatingLyricService.ACTION_STOP
+                        }
+                        startService(intent)
+                    }
                     result.success(true)
+                }
+                "setStatusBarLyricMode" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    result.success(FloatingLyricChannel.applyStatusBarMode(this, enabled))
                 }
                 "hasOverlayPermission" -> {
                     result.success(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(this) else true)
@@ -865,67 +919,21 @@ class MainActivity : FlutterActivity() {
                     // 丢失（restoreFloatingFromNative 用它判断是否恢复悬浮窗推送）。
                     result.success(FloatingLyricService.isRunning && FloatingLyricService.viewAdded)
                 }
+                "isScreenOn" -> {
+                    // P0-1：Dart 启动时主动对齐当前屏态（熄屏中冷启动收不到历史广播）。
+                    result.success(ScreenStateBridge.isScreenOn(this))
+                }
                 "setDesktopLyricConfig" -> {
-                    // 窗口不在时不再把服务拉起来：设置页「锁定歌词」等配置推送
-                    // 此前会无条件 startService，把一个谁都不会往里推词的空窗口
-                    // 建出来（黑框）。配置本来会落 SharedPreferences，下次真正
-                    // 开启（enable 随后会推同一份配置）时自然生效。
+                    // 窗口不在时不再把服务拉起来：配置推送不 startService（否则会建出
+                    // 一个没人推词的空窗口）。配置随后由开启时的推送 / 持久化设置生效。
+                    // 窗口在时走同进程直调（与 headless 通道共用 FloatingLyricChannel）。
                     if (FloatingLyricService.isRunning && FloatingLyricService.viewAdded) {
-                        val intent = Intent(this, FloatingLyricService::class.java).apply {
-                            action = FloatingLyricService.ACTION_SET_CONFIG
-                        call.argument<Double>(FloatingLyricService.EXTRA_FONT_SIZE)?.let {
-                            putExtra(FloatingLyricService.EXTRA_FONT_SIZE, it.toFloat())
-                        }
-                        call.argument<Double>(FloatingLyricService.EXTRA_DISPLAY_SCALE)?.let {
-                            putExtra(FloatingLyricService.EXTRA_DISPLAY_SCALE, it.toFloat())
-                        }
-                        call.argument<Boolean>(FloatingLyricService.EXTRA_DOUBLE_LINE)?.let {
-                            putExtra(FloatingLyricService.EXTRA_DOUBLE_LINE, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_OPACITY)?.let {
-                            putExtra(FloatingLyricService.EXTRA_OPACITY, it)
-                        }
-                        call.argument<Boolean>(FloatingLyricService.EXTRA_LOCKED)?.let {
-                            putExtra(FloatingLyricService.EXTRA_LOCKED, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_GRADIENT_START)?.let {
-                            putExtra(FloatingLyricService.EXTRA_GRADIENT_START, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_GRADIENT_END)?.let {
-                            putExtra(FloatingLyricService.EXTRA_GRADIENT_END, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_UNPLAYED_COLOR)?.let {
-                            putExtra(FloatingLyricService.EXTRA_UNPLAYED_COLOR, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_COLOR_MODE)?.let {
-                            putExtra(FloatingLyricService.EXTRA_COLOR_MODE, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_PRESET_INDEX)?.let {
-                            putExtra(FloatingLyricService.EXTRA_PRESET_INDEX, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_CUSTOM_GRAD_START)?.let {
-                            putExtra(FloatingLyricService.EXTRA_CUSTOM_GRAD_START, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_CUSTOM_GRAD_END)?.let {
-                            putExtra(FloatingLyricService.EXTRA_CUSTOM_GRAD_END, it)
-                        }
-                        call.intArg(FloatingLyricService.EXTRA_CUSTOM_UNPLAYED)?.let {
-                            putExtra(FloatingLyricService.EXTRA_CUSTOM_UNPLAYED, it)
-                        }
-                        }
-                        startService(intent)
+                        FloatingLyricChannel.applyDesktopConfig(call)
                     }
                     result.success(true)
                 }
                 "setPlaying" -> {
-                    val intent = Intent(this, FloatingLyricService::class.java).apply {
-                        action = FloatingLyricService.ACTION_SET_PLAYING
-                        putExtra(
-                            FloatingLyricService.EXTRA_IS_PLAYING,
-                            call.argument<Boolean>(FloatingLyricService.EXTRA_IS_PLAYING) ?: false
-                        )
-                    }
-                    startService(intent)
+                    FloatingLyricChannel.applySetPlaying(call)
                     result.success(true)
                 }
                 "seekTo" -> {
@@ -956,12 +964,45 @@ class MainActivity : FlutterActivity() {
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         try {
-                            startForegroundService(intent)
+                            // 2026-12-21（方案 B）：服务还活着时只发普通 startService，不制造
+                            // 新的「startForegroundService 后必须 startForeground」义务；只有
+                            // 服务实例不在时才 startForegroundService 真正拉起，并打上
+                            // EXTRA_FOREGROUND_START_REQUEST 让服务侧保证履约 —— P0-3 下
+                            // hasActiveMediaNotification() 会短路 startForeground，旧写法在
+                            // 后台更新通知会触发 ForegroundServiceDidNotStartInTime 闪退。
+                            if (AudioPlaybackService.hasActiveInstance()) {
+                                try {
+                                    startService(intent)
+                                } catch (e: IllegalStateException) {
+                                    // 后台被禁起普通服务（无 FGS 兜底）→ 退回带标记的前台服务启动
+                                    intent.putExtra(
+                                        AudioPlaybackService.EXTRA_FOREGROUND_START_REQUEST, true
+                                    )
+                                    startForegroundService(intent)
+                                }
+                            } else {
+                                intent.putExtra(
+                                    AudioPlaybackService.EXTRA_FOREGROUND_START_REQUEST, true
+                                )
+                                startForegroundService(intent)
+                            }
                         } catch (e: Exception) {
                             // 阶段6修复：App 转后台（导航等夺焦点）时后台启动前台服务会被系统
                             // 拒绝（ForegroundServiceStartNotAllowedException）。吞掉避免崩溃，
                             // 媒体通知由 media3 会话承载，保活服务稍后回到前台再恢复。
                             Log.w("MainActivity", "startForegroundService rejected: ${e.javaClass.simpleName}: ${e.message}")
+                            // v69：showNotification 不会执行 —— 先把会话身份账本（originalMediaId/
+                            // originalTitle/metadataGeneration）与媒体3 先行帧推进到新歌：否则账本
+                            // 停在上一首，后续任何 refreshMetadata → performMetadataRefresh 都会
+                            // 把旧歌名写回当前 item（通知标题「新→旧→新」回闪）；先行帧同时让
+                            // fork 代次 +1，上一首遗留的兜底封面任务在代次守卫即被拒。
+                            AudioPlaybackService.onNotificationStartRejected(
+                                call.argument<String>("songId") ?: "",
+                                call.argument<String>("title") ?: "",
+                                call.argument<String>("artist") ?: "",
+                                call.argument<String>("artUrl"),
+                                call.argument<String>("fallbackFilePath")
+                            )
                             // MD3Music fork（方案A·封面兜底）：服务启动被拒时媒体通知由
                             // media3 会话承载（不受影响），但封面注入依赖本服务前台启动——
                             // 直接调 AudioPlaybackService.injectCover 兜底注入封面到媒体3会话。
@@ -1007,70 +1048,68 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 // 蓝牙歌词兼容通道；原生端保持共享 MediaSession 的歌曲身份不变。
+                // P0-3：服务存活时同进程直调；实例为空才走原有 Intent 兜底
+                // （引擎进程还在但 AudioPlaybackService 可能尚未创建）。
                 "updateBluetoothLyric" -> {
-                    val intent = Intent(this, AudioPlaybackService::class.java).apply {
-                        action = AudioPlaybackService.ACTION_UPDATE_BT_LYRIC
-                        putExtra(
-                            AudioPlaybackService.EXTRA_BT_LYRIC_TEXT,
-                            call.argument<String>("lyric") ?: ""
-                        )
+                    val lyric = call.argument<String>("lyric") ?: ""
+                    if (!AudioPlaybackService.dispatchBluetoothLyric(lyric)) {
+                        val intent = Intent(this, AudioPlaybackService::class.java).apply {
+                            action = AudioPlaybackService.ACTION_UPDATE_BT_LYRIC
+                            putExtra(AudioPlaybackService.EXTRA_BT_LYRIC_TEXT, lyric)
+                        }
+                        startService(intent)
                     }
-                    startService(intent)
                     result.success(true)
                 }
-                // 适配 CarWith：车机投屏逐句歌词推送——与蓝牙歌词同款 Intent 转发，
-                // 落到 AudioPlaybackService.applyCarWithLyricLine（现读连接态刷门控
-                // → 300ms 合并窗口 → vendored 层写 ucar 歌词键）。
+                // 适配 CarWith：车机投屏逐句歌词推送——服务存活直调 applyCarWithLyricLine，
+                // 否则保留 Intent 兜底（落到 onStartCommand 同一实现）。
                 "updateCarWithLyricLine" -> {
-                    val intent = Intent(this, AudioPlaybackService::class.java).apply {
-                        action = AudioPlaybackService.ACTION_UPDATE_CAR_LYRIC
-                        putExtra(
-                            AudioPlaybackService.EXTRA_CAR_LYRIC_TEXT,
-                            call.argument<String>("lyric") ?: ""
-                        )
-                        putExtra(
-                            AudioPlaybackService.EXTRA_CAR_LYRIC_ENABLED,
-                            call.argument<Boolean>("enabled") ?: false
-                        )
+                    val lyric = call.argument<String>("lyric") ?: ""
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (!AudioPlaybackService.dispatchCarWithLyricLine(lyric, enabled)) {
+                        val intent = Intent(this, AudioPlaybackService::class.java).apply {
+                            action = AudioPlaybackService.ACTION_UPDATE_CAR_LYRIC
+                            putExtra(AudioPlaybackService.EXTRA_CAR_LYRIC_TEXT, lyric)
+                            putExtra(AudioPlaybackService.EXTRA_CAR_LYRIC_ENABLED, enabled)
+                        }
+                        startService(intent)
                     }
-                    startService(intent)
                     result.success(true)
                 }
                 // 蓝牙歌词：开关切换
                 "setBluetoothLyricEnabled" -> {
-                    val intent = Intent(this, AudioPlaybackService::class.java).apply {
-                        action = AudioPlaybackService.ACTION_SET_BT_LYRIC_ENABLED
-                        putExtra(
-                            AudioPlaybackService.EXTRA_BT_LYRIC_ENABLED,
-                            call.argument<Boolean>("enabled") ?: false
-                        )
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (!AudioPlaybackService.dispatchBluetoothLyricEnabled(enabled)) {
+                        val intent = Intent(this, AudioPlaybackService::class.java).apply {
+                            action = AudioPlaybackService.ACTION_SET_BT_LYRIC_ENABLED
+                            putExtra(AudioPlaybackService.EXTRA_BT_LYRIC_ENABLED, enabled)
+                        }
+                        startService(intent)
                     }
-                    startService(intent)
                     result.success(true)
                 }
                 // LyricInfo 歌词转发：写入 MediaSession 元数据 extras.lyricInfo
                 // （空字符串表示移除，切歌/功能关闭时使用）
                 "updateLyricInfo" -> {
-                    val intent = Intent(this, AudioPlaybackService::class.java).apply {
-                        action = AudioPlaybackService.ACTION_UPDATE_LYRIC_INFO
-                        putExtra(
-                            AudioPlaybackService.EXTRA_LYRIC_INFO,
-                            call.argument<String>("lyricInfo") ?: ""
+                    val lyricInfo = call.argument<String>("lyricInfo") ?: ""
+                    val songId = call.argument<String>("songId") ?: ""
+                    val sessionGeneration = call.argument<Int>("sessionGeneration") ?: 0
+                    val hasTranslation = call.argument<Boolean>("hasTranslation")
+                    if (!AudioPlaybackService.dispatchLyricInfoUpdate(
+                            lyricInfo, songId, sessionGeneration, hasTranslation
                         )
-                        putExtra(
-                            AudioPlaybackService.EXTRA_MEDIA_ID,
-                            call.argument<String>("songId") ?: ""
-                        )
-                        putExtra(
-                            AudioPlaybackService.EXTRA_LYRIC_SESSION_GENERATION,
-                            call.argument<Int>("sessionGeneration") ?: 0
-                        )
-                        putExtra(
-                            AudioPlaybackService.EXTRA_HAS_LYRIC_TRANSLATION,
-                            call.argument<Boolean>("hasTranslation") ?: false
-                        )
+                    ) {
+                        val intent = Intent(this, AudioPlaybackService::class.java).apply {
+                            action = AudioPlaybackService.ACTION_UPDATE_LYRIC_INFO
+                            putExtra(AudioPlaybackService.EXTRA_LYRIC_INFO, lyricInfo)
+                            putExtra(AudioPlaybackService.EXTRA_MEDIA_ID, songId)
+                            putExtra(AudioPlaybackService.EXTRA_LYRIC_SESSION_GENERATION, sessionGeneration)
+                            hasTranslation?.let {
+                                putExtra(AudioPlaybackService.EXTRA_HAS_LYRIC_TRANSLATION, it)
+                            }
+                        }
+                        startService(intent)
                     }
-                    startService(intent)
                     result.success(true)
                 }
                 // 锁屏歌词：开关 / 数据推送（headless 唤醒场景由 AudioPlaybackService 兜底）
@@ -1241,19 +1280,21 @@ class MainActivity : FlutterActivity() {
         folderPickerChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickFolder" -> {
-                    val safe = SafeReplyOnceResult(result)
+                    val safe = SafeReplyOnceResult(result, "folder picker")
                     folderPickerResult = safe
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                     }
                     try {
+                        SwipeExitPolicy.markPickerStarted()
                         startActivityForResult(intent, FOLDER_PICKER_REQUEST_CODE)
                     } catch (error: Exception) {
                         // TV 等系统普遍没有 DocumentsUI（ACTION_OPEN_DOCUMENT_TREE
                         // 无解析目标），未捕获的 ActivityNotFoundException 会直接
                         // 闪退。这里区分"打不开"（PICKER_UNAVAILABLE，Dart 侧兜底
                         // 内置目录选择弹层）与"用户取消"（success(null)）。
+                        SwipeExitPolicy.markPickerFinished()
                         Log.e("FolderPicker", "打开 SAF 目录选择器失败: ${error.message}")
                         folderPickerResult = null
                         // 走安全包装：即使 reply 已被 ROM 时序提交过也不会崩
@@ -1307,7 +1348,13 @@ class MainActivity : FlutterActivity() {
         fontPickerChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickFontFile" -> {
-                    fontPickerResult = result
+                    val safe = SafeReplyOnceResult(result, "font picker")
+                    fontPickerResult = safe
+                    val requestedName = call.argument<String>("fileName")
+                    fontPickerTargetName =
+                        requestedName?.takeIf {
+                            it.matches(Regex("^[A-Za-z0-9_-]+\\.(ttf|otf)$"))
+                        } ?: "user_custom.ttf"
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         // 主 MIME：font/ttf；EXTRA_MIME_TYPES 兼容 OTF 与未注册 MIME
@@ -1326,16 +1373,28 @@ class MainActivity : FlutterActivity() {
                         )
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    startActivityForResult(intent, FONT_PICKER_REQUEST_CODE)
+                    try {
+                        SwipeExitPolicy.markPickerStarted()
+                        startActivityForResult(intent, FONT_PICKER_REQUEST_CODE)
+                    } catch (error: Exception) {
+                        // 无 DocumentsUI 的 ROM（部分车机/TV）会抛 ActivityNotFoundException，
+                        // 未捕获即闪退。这里回错误码，Dart 侧按「未选到」静默降级。
+                        SwipeExitPolicy.markPickerFinished()
+                        Log.e("FontPicker", "打开字体选择器失败: ${error.message}")
+                        fontPickerResult = null
+                        safe.error("PICKER_UNAVAILABLE", "系统文件选择器不可用: ${error.message}", null)
+                    }
                 }
                 else -> result.notImplemented()
             }
         }
 
         // 注册背景图片选择器 MethodChannel
-        // 用 ACTION_OPEN_DOCUMENT 打开系统图片选择器，过滤常见图片 MIME
+        // 用 ACTION_OPEN_DOCUMENT 打开系统文件选择器；额外放开本地 MP4（视频壁纸），
+        // 通过 EXTRA_MIME_TYPES 让选择器同时列出图片与 video/mp4（type 仍是 image/*，
+        // 只有显式附加 MIME 才能列出视频，且不放开其它视频容器）。
         // 选中后原生端把 content URI 流拷贝到 filesDir/background/bg.<ext>
-        // 返回真实路径给 Dart 端用 Image.file 渲染 + PaletteGenerator 莫奈取色
+        // 返回真实路径给 Dart 端用；图片走 Image.file，.mp4 走 video_player。
         val backgroundPickerChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             BACKGROUND_PICKER_CHANNEL
@@ -1343,16 +1402,33 @@ class MainActivity : FlutterActivity() {
         backgroundPickerChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickBackgroundImage" -> {
-                    backgroundPickerResult = result
+                    val safe = SafeReplyOnceResult(result, "background picker")
+                    backgroundPickerResult = safe
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "image/*"
+                        type = "*/*"
+                        putExtra(
+                            Intent.EXTRA_MIME_TYPES,
+                            arrayOf(
+                                "image/*",
+                                "video/mp4"
+                            )
+                        )
                         addFlags(
                             Intent.FLAG_GRANT_READ_URI_PERMISSION or
                                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                         )
                     }
-                    startActivityForResult(intent, BACKGROUND_PICKER_REQUEST_CODE)
+                    try {
+                        SwipeExitPolicy.markPickerStarted()
+                        startActivityForResult(intent, BACKGROUND_PICKER_REQUEST_CODE)
+                    } catch (error: Exception) {
+                        // 同上：无系统图片选择器的 ROM 会抛 ActivityNotFoundException。
+                        SwipeExitPolicy.markPickerFinished()
+                        Log.e("BackgroundPicker", "打开图片选择器失败: ${error.message}")
+                        backgroundPickerResult = null
+                        safe.error("PICKER_UNAVAILABLE", "系统图片选择器不可用: ${error.message}", null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -1413,6 +1489,9 @@ class MainActivity : FlutterActivity() {
         // headless 引擎（那里没有查看器界面），故只在这里注册一次。
         ImageSaverPlugin(this).register(flutterEngine)
 
+        // 实况照片（Motion Photo）逐帧视频 + 音频编码插件：仅 UI 引擎需要
+        LivePhotoPlugin(this).register(flutterEngine)
+
         // 注册桌面小组件 MethodChannel：Flutter 侧推送播放状态到 AppWidget
         HomeWidgetChannel.register(this, flutterEngine.dartExecutor.binaryMessenger)
 
@@ -1467,6 +1546,47 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                     finishAndRemoveTask()
                 }
+                else -> result.notImplemented()
+            }
+        }
+
+        // P0-6: 后台播放可靠性 MethodChannel——查询通知/电池优化状态，跳转系统设置页。
+        // 与 wakelock/task 通道同风格：只读查询 + 直达系统页，不做后台动作。
+        val backgroundGuardChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            BACKGROUND_GUARD_CHANNEL
+        )
+        backgroundGuardChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "check" -> {
+                    val notificationsEnabled = checkMcpNotifyEnabled()
+                    val ignoringBattery = runCatching {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        pm.isIgnoringBatteryOptimizations(packageName)
+                    }.getOrDefault(false)
+                    // 小米系（MIUI / HyperOS）的「省电策略」由 PowerKeeper 管控：
+                    // 官方文档说明受限（非「无限制」）时 isBackgroundRestricted()
+                    // 返回 true，选「无限制」即取消限制。AOSP 的电池优化白名单
+                    // 不一定与厂商策略同步，故两者任一受限都算未放开。
+                    val backgroundRestricted = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                            am.isBackgroundRestricted
+                        } else {
+                            false
+                        }
+                    }.getOrDefault(false)
+                    result.success(mapOf(
+                        "notificationsEnabled" to notificationsEnabled,
+                        "ignoringBatteryOptimizations" to ignoringBattery,
+                        "powerPolicyRestricted" to (!ignoringBattery || backgroundRestricted),
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                    ))
+                }
+                "openNotificationSettings" -> result.success(openNotificationSettings())
+                "openBatteryOptimizationSettings" ->
+                    result.success(openBatteryOptimizationSettings())
+                "openAppDetails" -> result.success(openAppDetailsSettings())
                 else -> result.notImplemented()
             }
         }
@@ -1541,6 +1661,37 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // MCP 调用结果系统通知（Android 通知栏渠道 mcp_calls）：
+        // areEnabled 查运行时授权；requestPermission 拉系统弹窗（结果经
+        // onRequestPermissionsResult 回填）；post 建渠道 + 投递。全部 runCatching
+        // 包裹：通知能力失败绝不能影响启动或其它通道。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MCP_NOTIFY_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "areEnabled" -> result.success(checkMcpNotifyEnabled())
+                    "requestPermission" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            pendingNotifyPermissionResult = result
+                            requestPermissions(
+                                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                                MCP_NOTIFY_PERMISSION_REQUEST,
+                            )
+                        } else {
+                            result.success(true)
+                        }
+                    }
+                    "post" -> {
+                        val args = call.arguments as? Map<*, *>
+                        val title = args?.get("title") as? String ?: ""
+                        val body = args?.get("body") as? String ?: ""
+                        runCatching { postMcpNotify(title, body) }
+                            .onSuccess { result.success(null) }
+                            .onFailure { result.success(null) }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     /// 原生震动分发：把 Dart/m3e_core 传入的语义 type 映射到系统预定义
@@ -1660,6 +1811,27 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        // 选择器已回到本 Activity：解除「picker 在途」保护（见 SwipeExitPolicy）。
+        // 必须放在下面的分支之外——任何分支（含异常路径）都要解除，否则一旦漏掉
+        // 就会永久屏蔽「划掉后台自动退出」。
+        if (requestCode == FOLDER_PICKER_REQUEST_CODE ||
+            requestCode == FONT_PICKER_REQUEST_CODE ||
+            requestCode == BACKGROUND_PICKER_REQUEST_CODE
+        ) {
+            SwipeExitPolicy.markPickerFinished()
+        }
+        try {
+            handleActivityResult(requestCode, resultCode, data)
+        } catch (t: Throwable) {
+            // 兜底：任何 picker 结果处理异常都绝不能冒泡出 onActivityResult。
+            // `Failure delivering result` 会直接杀进程（issue #277 车机播放中闪退），
+            // 而这里能失败的只有「reply 已提交」「URI 权限」「拷贝文件」这类
+            // 非致命错误——记日志后让 Dart 侧按超时/失败态降级即可。
+            Log.e("MainActivity", "处理 activity result 失败（request=$requestCode）", t)
+        }
+    }
+
+    private fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == FOLDER_PICKER_REQUEST_CODE) {
             if (resultCode == RESULT_OK && data?.data != null) {
                 val treeUri = data.data!!
@@ -1683,7 +1855,7 @@ class MainActivity : FlutterActivity() {
                 Thread {
                     try {
                         val targetDir = File(filesDir, "fonts").apply { mkdirs() }
-                        val targetFile = File(targetDir, "user_custom.ttf")
+                        val targetFile = File(targetDir, fontPickerTargetName)
                         contentResolver.openInputStream(uri).use { input ->
                             targetFile.outputStream().use { output ->
                                 input?.copyTo(output)
@@ -1765,7 +1937,108 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /// 根据 content URI 推断图片扩展名（MIME → ext；取不到时用 URI 文件名后缀，再兜底 jpg）。
+    /// MCP 调用结果系统通知：运行时授权查询（Android 13+；低版本恒 true）。
+    private fun checkMcpNotifyEnabled(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.areNotificationsEnabled() ?: true
+        }.getOrDefault(true)
+    }
+
+    /// 打开本应用通知设置页（低版本回退到系统通知总览）。跳转失败返回 false。
+    private fun openNotificationSettings(): Boolean = runCatching {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            Intent("android.settings.ACTION_NOTIFICATION_SETTINGS")
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    /// 打开电池优化豁免：优先本应用豁免申请页，ROM 不支持时回退电池优化总览。
+    private fun openBatteryOptimizationSettings(): Boolean = runCatching {
+        val request = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.fromParts("package", packageName, null)
+        )
+        request.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(request)
+            true
+        } catch (_: Throwable) {
+            val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(fallback)
+            true
+        }
+    }.getOrDefault(false)
+
+    /// 打开本应用详情页（部分 ROM 的自启动 / 后台限制项挂在应用详情下）。
+    private fun openAppDetailsSettings(): Boolean = runCatching {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    /// MCP 调用结果系统通知：投递到独立渠道 `mcp_calls`。
+    ///
+    /// 渠道刻意 IMPORTANCE_DEFAULT + setSilent(true)：AI 轮询类调用可能有数秒
+    /// 间隔的通知流，静音投递避免每次响铃/震动静默打扰，但仍保留角标与横幅可见性。
+    /// 渠道一旦创建重要性不可更改，故固定此档；通知 id 自增保证多条并存可分辨。
+    @Synchronized
+    private fun postMcpNotify(title: String, body: String) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = manager.getNotificationChannel(MCP_NOTIFY_CHANNEL_ID)
+            if (channel == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        MCP_NOTIFY_CHANNEL_ID,
+                        "MCP 调用结果",
+                        NotificationManager.IMPORTANCE_DEFAULT,
+                    ).apply { description = "外部 AI 客户端调用 MD3Music MCP 工具的结果通知" }
+                )
+            }
+        }
+        mcpNotifyId++
+        val builder = NotificationCompat.Builder(this, MCP_NOTIFY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setSilent(true)
+        runCatching { manager.notify(mcpNotifyId, builder.build()) }
+    }
+
+    /// POST_NOTIFICATIONS 申请结果回填（requestPermission 时挂起的 Result）。
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == MCP_NOTIFY_PERMISSION_REQUEST) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            runCatching { pendingNotifyPermissionResult?.success(granted) }
+            pendingNotifyPermissionResult = null
+        }
+    }
+
+    /// 根据 content URI 推断素材扩展名（MIME → ext；取不到时用 URI 文件名后缀，再兜底 jpg）。
+    ///
+    /// 视频壁纸只接受 `video/mp4` → `mp4`；其它 video/* 一律退成 jpg，
+    /// Dart 侧按图片处理时会自然回落默认壁纸，不会去起视频解码器。
     private fun guessImageExtension(uri: Uri): String {
         return try {
             val mime = contentResolver.getType(uri)
@@ -1776,10 +2049,13 @@ class MainActivity : FlutterActivity() {
                 "image/bmp" -> "bmp"
                 "image/heic", "image/heif" -> "heic"
                 "image/svg+xml" -> "svg"
+                "video/mp4" -> "mp4"
                 else -> {
-                    uri.lastPathSegment?.substringAfterLast('.', "")
+                    val suffix = uri.lastPathSegment?.substringAfterLast('.', "")
+                        ?.lowercase()
                         ?.takeIf { it.isNotBlank() && it.length <= 5 }
-                        ?: "jpg"
+                    // 文件名后缀兜底到 mp4 时仍按视频处理；其余保持既有行为。
+                    suffix ?: "jpg"
                 }
             }
         } catch (_: Exception) {

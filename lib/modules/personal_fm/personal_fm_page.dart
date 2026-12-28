@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
 
@@ -302,12 +302,14 @@ class _PersonalFmPageState extends State<PersonalFmPage> {
           hash: lastSong?.hash,
           songId: lastSong?.songId,
           action: 'play',
+          hashLikeList: kugou.fmHashLikeHashes,
         );
       } catch (_) {
         result = await kugou.apiClient.getPersonalFm(
           mode: _selectedMode,
           songPoolId: _selectedSongPoolId,
           action: 'play',
+          hashLikeList: kugou.fmHashLikeHashes,
         );
       }
       if (!mounted) return;
@@ -497,6 +499,7 @@ class _PersonalFmPageState extends State<PersonalFmPage> {
         MediaQuery.orientationOf(context) == Orientation.landscape;
 
     return Scaffold(
+      extendBodyBehindAppBar: appBarFloats(context),
       appBar: ScrollAwareAppBar(
         title: '私人 FM',
         opaque: true,
@@ -510,7 +513,8 @@ class _PersonalFmPageState extends State<PersonalFmPage> {
           // 与本地音乐使用同一内容宽度/页边距；保留宿主注入的播放栏占位。
           padding: EdgeInsets.fromLTRB(
             AppSpacing.lg,
-            AppSpacing.md,
+            // 液态玻璃：SingleChildScrollView 不自动消费 padding，顶部补顶栏高度。
+            AppSpacing.md + glassTopContentInset(context),
             AppSpacing.lg,
             AppSpacing.lg + MediaQuery.paddingOf(context).bottom,
           ),

@@ -1,11 +1,12 @@
 import 'dart:async';
+import '../../core/a11y/a11y_slider.dart';
 import '../../core/utils/lyric_timeline.dart';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
@@ -41,9 +42,14 @@ import '../../widgets/player_dock/tv_player_edge_action.dart';
 import '../../widgets/player_top_bar_actions.dart';
 import '../../widgets/player_top_bar_tab_dots.dart';
 import '../../core/utils/local_lyric_loader.dart';
+import '../../core/utils/lyric_identity.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_toast.dart';
+import '../../core/utils/artist_resolver.dart';
 import '../../widgets/add_to_playlist_dialog.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/glass/glass_sheet.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 import '../../main.dart';
 import '../../data/models/album.dart';
 import '../../data/models/song.dart';
@@ -61,22 +67,26 @@ import 'audio_quality_dialog.dart';
 import 'accompany_toggle.dart';
 import 'mv_player_page.dart';
 import 'sleep_timer_sheet.dart';
+import 'play_mode_picker_sheet.dart';
 import 'speed_picker_sheet.dart';
 import 'song_info_page.dart';
 import '../../providers/favorites_provider.dart';
 import '../../data/repositories/song_match_repository.dart';
 import '../../providers/song_match_provider.dart';
 import '../../providers/kugou_provider.dart';
+import '../../providers/lyric_selection_controller.dart';
 import '../../providers/local_favorites_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../../providers/comment_display_provider.dart';
 import '../../services/depth_cover_service.dart';
-import '../../services/kugou_api/kugou_api_client.dart';
 import '../../services/kugou_api/comment_reply_target.dart';
 import 'comment_compose_sheet.dart';
 import 'comments_view.dart';
 import 'lyrics_view.dart';
+import 'lyrics_share/lyrics_share_lines.dart';
+import 'lyrics_share/lyrics_share_page.dart';
+import 'lyric_source_sheet.dart';
 import 'player_tab_layout.dart';
 import 'player_tab_pager.dart';
 import 'player_volume_state.dart';
@@ -112,6 +122,7 @@ import 'dlna_cast_sheet.dart';
 import 'full_player_route.dart';
 import 'lyric_flight_batcher.dart';
 import 'playback_center_sheet.dart';
+import 'player_blacklist_section.dart';
 // 只引入形变槽位：PlayerCoverSlot 内部转发到 player_cover_morph.dart 的登记簿，
 // 本文件不直接用登记簿或纯函数，少引一个包就少一条 unused_import。
 import 'player_cover_morph.dart';
@@ -120,6 +131,7 @@ import 'player_cover_morph_layer.dart';
 import 'player_page_role.dart';
 import 'player_zen_bridge.dart';
 import 'widgets/cover_switch_pager.dart';
+import 'widgets/cover_swipe_gesture.dart';
 import 'widgets/title_switch_fade.dart';
 import 'widgets/song_danmaku_host.dart';
 
@@ -210,6 +222,9 @@ class _FullPlayerState extends State<FullPlayer>
   String _derivedFilterPattern = '';
   bool _hasTranslation = false;
   bool _hasRoma = false;
+  /// 副行模式自动校正已应用的键（歌曲身份 + 翻译/罗马音能力）：只在换歌或
+  /// 能力变化时重算，同一首歌内用户长按选定的模式不被重新解析覆盖。
+  String _subLineModeSyncKey = '';
   bool _isLoadingLyrics = false;
 
   /// 歌词类提交的转场排队器：转场窗口内排队、落位后一次性应用（见 [LyricFlightBatcher]）。
@@ -739,14 +754,14 @@ class _FullPlayerState extends State<FullPlayer>
   }
 
   /// 弹出歌手选择 BottomSheet（多位歌手场景）。
-  /// 第一位歌手直接使用 song.artistId 跳转；
-  /// 其他歌手通过 searchArtists 接口查询 ID 后跳转。
+  /// 有多歌手署名（authors）时按名直接取 id 跳转；缺署名时第一位用
+  /// song.artistId，其他歌手通过 searchArtists 接口查询 ID 后跳转。
   void _showArtistSelector(
     BuildContext context,
     Song song,
     List<String> artists,
   ) {
-    showM3EModalBottomSheet(
+    showGlassM3EModalSheet(
       context: context,
       // 播放页所有弹层统一用实色背景（全局 M3E 主题默认 0.97 alpha 让背景图透出，
       // 压在封面/壁纸上时内容会透底难辨），逐个调用点显式覆盖。
@@ -769,12 +784,17 @@ class _FullPlayerState extends State<FullPlayer>
                   title: Text(name),
                   onTap: () {
                     Navigator.pop(sheetCtx);
-                    // 第一位歌手直接用 song.artistId（数据已存在）
-                    if (name == artists.first) {
+                    // 接口带回了多歌手署名（authors）：按名直接拿 id 跳转，
+                    // 不必再走「按名搜索」；缺署名时才回落旧口径。
+                    final creditId = findSongArtistIdByName(song, name);
+                    if (creditId != null) {
+                      _pushArtistPage(creditId, name);
+                    } else if (name == artists.first) {
+                      // 第一位歌手直接用 song.artistId（数据已存在）
                       _pushArtistPage(song.artistId, name);
                     } else {
-                      // 其他歌手需要先搜索查询 ID
-                      _pushArtistPageByName(name);
+                      // 缺署名：按 albumAudioId 拉作者表 / 唯一同名搜索兜底
+                      _pushArtistPageByName(song, name);
                     }
                   },
                 );
@@ -786,9 +806,10 @@ class _FullPlayerState extends State<FullPlayer>
     );
   }
 
-  /// 通过歌手名搜索后跳转歌手详情页。
-  /// 显示 loading → 调用 searchArtists → 取第一个匹配 → 跳转
-  Future<void> _pushArtistPageByName(String name) async {
+  /// 缺署名时解析歌手 id 后跳转歌手详情页。
+  /// 显示 loading → [resolveArtistForSong]（署名 → /krm/audio 作者表 →
+  /// 唯一同名搜索候选，绝不盲取搜索第一位）→ 跳转；解析失败给提示。
+  Future<void> _pushArtistPageByName(Song song, String name) async {
     // 显示 loading
     showDialog<void>(
       context: context,
@@ -799,16 +820,14 @@ class _FullPlayerState extends State<FullPlayer>
     final navigator = Navigator.of(context, rootNavigator: true);
     void Function()? pendingPush;
     try {
-      final api = KugouApiClient();
-      final result = await api.searchArtists(name, pagesize: 5);
-      if (result == null || result.isEmpty) {
+      final resolved = await resolveArtistForSong(song, name);
+      if (resolved == null) {
         showToast('未找到歌手「$name」', long: true);
         return;
       }
-      final artist = result.first;
       if (!mounted) return;
       // 跳转要用 context，且必须等 loading 关掉后再 push，故先存起来
-      pendingPush = () => _pushArtistPage(artist.id, artist.name);
+      pendingPush = () => _pushArtistPage(resolved.id, resolved.name);
     } catch (e) {
       // showToast 不需要 context，State 已 dispose 也要把失败告知用户
       showToast('搜索歌手失败：$e', long: true);
@@ -924,6 +943,8 @@ class _FullPlayerState extends State<FullPlayer>
     // [_onCreditFilterPrefsChanged]）。AM 歌词偏好是全局真值源，MD3 播放页
     // 同样订阅它做内容过滤（样式仍走 Md3LyricPreferences，互不干扰）。
     LyricPreferences.instance.addListener(_onCreditFilterPrefsChanged);
+    // 歌词源面板切换版本后，当前歌曲要丢缓存重取（见 [_onLyricSelectionChanged]）
+    LyricSelectionController.instance.addListener(_onLyricSelectionChanged);
     _artworkFadeController = AnimationController(
       duration: const Duration(milliseconds: 1000),
       vsync: this,
@@ -1426,6 +1447,7 @@ class _FullPlayerState extends State<FullPlayer>
     } catch (_) {}
     DesktopLyricService.instance.removeListener(_onDesktopLyricChanged);
     LyricPreferences.instance.removeListener(_onCreditFilterPrefsChanged);
+    LyricSelectionController.instance.removeListener(_onLyricSelectionChanged);
     kLandscapeDetachedControlsEnabled.removeListener(
       _onDetachedControlsSettingChanged,
     );
@@ -2043,10 +2065,17 @@ class _FullPlayerState extends State<FullPlayer>
           _hasTranslation = parsedLyrics.any(
             (line) => line.translation != null && line.translation!.isNotEmpty,
           );
+          // 音译可用性同 AM 页口径：逐字音译存在时整行 roma 已被置空，
+          // 需按 hasWordPronunciation 兜底，否则这类歌的罗马音按钮整颗不显示。
           _hasRoma = parsedLyrics.any(
-            (line) => line.roma != null && line.roma!.isNotEmpty,
+            (line) =>
+                (line.roma != null && line.roma!.isNotEmpty) ||
+                line.hasWordPronunciation,
           );
         });
+        // 副行能力刷新后按当前歌曲校正显示模式：换歌、或翻译/罗马音的有无
+        // 发生变化时，按钮图标与副行内容自动跟随，不必用户再长按切换。
+        _syncSubLineModeToCapability(songId);
       });
     }
 
@@ -2062,6 +2091,11 @@ class _FullPlayerState extends State<FullPlayer>
       }
       final matchInfo = song is Song ? matchInfoForSong(song) : null;
       final preferOnlineLyrics = matchInfo?.preferOnlineLyrics == true;
+      // 歌词身份（hash / 本地标识 / 检索词）统一由 LyricIdentity 派生：
+      // 手动选版以同一身份为键，各处各算会导致「选了不生效」。
+      final identity = song is Song
+          ? resolveLyricIdentity(song, match: matchInfo)
+          : null;
 
       // 本地歌曲优先读取内嵌歌词（ID3 USLT / SYLT / Vorbis LYRICS / MP4 ©lyr）；
       // 单曲偏好开启时跳过，直接走在线。云盘歌曲无本地文件，跳过内嵌读取。
@@ -2079,15 +2113,12 @@ class _FullPlayerState extends State<FullPlayer>
         final kugouProvider = context.read<KugouProvider>();
         // 本地/云盘歌曲：命中匹配记忆时用在线 hash 精确检索；未命中传空 hash
         // 让酷狗 API 完全基于 songName 搜索歌词
-        final matchedHash =
-            (matchInfo != null && matchInfo.isMatched) ? matchInfo.hash : null;
-        final lyricHash = matchedHash ??
-            ((song is Song && !song.isOnline) ? '' : songId);
-        // 搜索关键词用"歌名 艺术家"提高匹配准确度
-        final searchName = (song is Song && song.artist != '未知艺术家')
-            ? '${song.title} ${song.artist}'
-            : song.title;
-        final lyric = await kugouProvider.getLyric(lyricHash, songName: searchName,
+        final lyric = await kugouProvider.getLyric(
+          identity?.hash ?? '',
+          songName: identity?.searchName ?? song.displayName,
+          durationMs: identity?.durationMs,
+          albumAudioId: identity?.albumAudioId,
+          localIdentity: identity?.localIdentity,
           onProgress: (partial) => showLyrics(
             partial.displayKrcLyric ?? partial.displayLrcLyric ?? partial.displayLyric ?? '',
             translationText: partial.translatedContent, romaText: partial.romaContent,
@@ -2200,6 +2231,34 @@ class _FullPlayerState extends State<FullPlayer>
     });
   }
 
+  /// 歌词源面板应用/恢复版本后的回调。
+  ///
+  /// 只重取「被改动的那首歌」：先确认广播身份与当前歌曲一致（本地歌曲要靠
+  /// 匹配记忆才能算出同一个身份键，故先等仓库就绪），再清掉元数据去重键并
+  /// 重跑 [_fetchLyrics]，让歌词立刻换成新版本。
+  void _onLyricSelectionChanged() {
+    if (!mounted) return;
+    final song = context.read<PlayerProvider>().currentSong;
+    if (song == null) return;
+    final changed = LyricSelectionController.instance.identity;
+    if (changed == null || changed.isEmpty) return;
+    unawaited(() async {
+      try {
+        await SongMatchRepository().ensureLoaded();
+      } catch (_) {
+        // 匹配记忆不可用时按无匹配口径继续比对，不阻断刷新。
+      }
+      if (!mounted) return;
+      final identity = resolveLyricIdentity(
+        song,
+        match: matchInfoForSong(song),
+      );
+      if (identity.key != changed) return;
+      _lastLyricMetadataKey = '';
+      await _fetchLyrics(song);
+    }());
+  }
+
   /// 封面淡入淡出：旧封面淡出 + 新封面淡入，400ms easeInOut。
   Widget _buildCrossfadeArtwork(
     String? artworkUrl,
@@ -2236,8 +2295,8 @@ class _FullPlayerState extends State<FullPlayer>
                   fallbackFilePath: fallbackFilePath,
                   fit: BoxFit.cover,
                   iconSize: iconSize,
-                  backgroundColor: colorScheme.surfaceContainerHighest,
-                  iconColor: colorScheme.onSurfaceVariant,
+                  backgroundColor: colorScheme.primaryContainer,
+                  iconColor: colorScheme.primary,
                 ),
               ),
             ),
@@ -2326,7 +2385,7 @@ class _FullPlayerState extends State<FullPlayer>
     if (currentSong == null) {
       return Scaffold(
         backgroundColor: colorScheme.surface,
-        appBar: AppBar(leading: const BackButton()),
+        appBar: AppBar(leading: glassBackLeading(context)),
         body: const Center(child: Text('暂无播放')),
       );
     }
@@ -2484,15 +2543,16 @@ class _FullPlayerState extends State<FullPlayer>
                 ),
                 // 封面 tab：宽屏/平板不存在（封面常驻左栏）
                 if (_tabLayout.hasCover)
-                  GestureDetector(
+                  CoverPullGestureDetector(
                     onTap: () {
                       // 长按封面切 Zen 模式后松手不再当作点击跳歌词页
                       if (_consumeZenPressTap()) return;
                       _goToTab(_tabLayout.lyricsIndex);
                     },
-                    behavior: HitTestBehavior.opaque,
                     // 封面 tab 支持向下拖拽原路返回关闭播放器（全平台恢复：
-                    // Windows 的窗口拖动只占顶栏中段，与封面手势不冲突）
+                    // Windows 的窗口拖动只占顶栏中段，与封面手势不冲突）。
+                    // 竖向识别器与封面横滑共用 30° 角度判据：>30° 的斜下 /
+                    // 竖向拖拽归这里，≤30° 才归封面横滑切歌。
                     onVerticalDragStart: _coverPullToCollapseEnabled
                         ? _onTopBarDragStart
                         : null,
@@ -2663,9 +2723,8 @@ class _FullPlayerState extends State<FullPlayer>
                   child: Builder(
                     builder: (context) {
                       // 封面 / 曲名 / 进度尺 / 播放键共用**同一个内容盒**：左右内衬只按
-                      // 栏宽取一次比例，四件都贴这条边线（改造前各吃各的：栏内衬写死 16、
-                      // 曲名按封面边长、播放键按自然宽、尺还额外叠一层控制带的 16，
-                      // 实测 800×360 上 147 / 120 / 164 三种宽度并存，边缘对不齐）。
+                      // 栏宽取一次比例。曲名与进度尺贴满内容宽；封面在盒内居中，高度
+                      // 不足时按 coverSize 缩小，不再反过来限制曲名宽度。
                       // 纵向居中令上下留白相等。
                       return Padding(
                         padding: EdgeInsets.symmetric(
@@ -2679,29 +2738,17 @@ class _FullPlayerState extends State<FullPlayer>
                           animation: _zenAnimation,
                           builder: (context, _) => LayoutBuilder(
                           builder: (context, constraints) {
-                            // 封面正方形边长：宽、高两个方向取小的那个。chrome 取
-                            // 「实际排在曲名下方那几件」的实测预留，预留准了封面边长
-                            // 才等于曲名盒的宽度，四件才共用一条左右边线。
-                            //
-                            // **chrome 要按 Zen 进度折算**：曲名 / 进度尺 / 播放键在
-                            // Zen 下被 `ZenFade` 的 SizeTransition 折成 0 高，空间确实
-                            // 让出来了；预留若不跟着归零，`coverSize` 就照旧扣掉整条
-                            // chrome，让出来的 190dp 一分都不补给封面 —— 表现为「进 Zen
-                            // 封面不再变大、横屏手机上明显比旧版小」。读的是**同一个**
-                            // _zenAnimation，所以折叠与长大在同一帧序列里，不会出现
-                            // 「预留先归零、Flexible 把封面压成扁方块」的中间态。
-                            // 注意 `bandFits` 不吃这个折算：它决定尺挂在哪一栏，
-                            // 跟着 Zen 翻脸会在淡出途中整块重排。
-                            final chrome = (bandInLeftPane
-                                ? PlayerWidePane.bandChrome()
-                                : _detachedControls
-                                ? PlayerWidePane.titleChrome()
-                                : PlayerWidePane.clusterChrome()) *
-                                (1 - _zenAnimation.value);
-                            final size = PlayerWidePane.coverSize(
+                            // 封面边长统一走 PlayerWidePane.wideCoverSide：chrome 按
+                            // Zen 进度折算（曲名 / 进度尺 / 播放键在 Zen 下被
+                            // SizeTransition 折成 0 高，预留不跟着归零封面就不会变大），
+                            // `bandFits` 不吃这个折算（尺挂哪一栏不能在淡出途中翻脸）。
+                            // 封面形变预热估算共用这一份公式。
+                            final size = PlayerWidePane.wideCoverSide(
                               innerWidth: constraints.maxWidth,
                               innerHeight: constraints.maxHeight,
-                              chrome: chrome,
+                              bandInLeftPane: bandInLeftPane,
+                              detachedControls: _detachedControls,
+                              zenProgress: _zenAnimation.value,
                             );
                             return Align(
                               alignment: Alignment.center,
@@ -2712,15 +2759,14 @@ class _FullPlayerState extends State<FullPlayer>
                                   // 封面：横屏 + 写真背景开启时隐藏（避免与背景写真重复）
                                   if (!hideArtworkForPhotoBg)
                                     Flexible(
-                                      // 封面定正方形且**按 size 收宽**：与下面的曲名盒同宽，
-                                      // 左栏四件（封面/曲名/尺/播放键）才共用同一条左右边线。
-                                      // chrome 预留按实测算，故这里不会被压成非方形。
+                                      // 封面定正方形且**按 size 收宽**，在完整内容盒内居中；
+                                      // 高度不足时可以比下面的曲名盒窄。chrome 预留按实测算，
+                                      // 故这里不会被压成非方形。
                                       child: SizedBox.square(
                                         dimension: size,
                                         // 封面支持向下拖拽原路返回关闭播放器（横屏/pad 与竖屏一致），
                                         // 同时保留长按封面进入/退出 Zen 模式（按压内缩 + 引导提示）
-                                        child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
+                                        child: CoverPullGestureDetector(
                                           // 横屏封面仅注册竖向拖拽时，静止点击会被唯一的
                                           // VerticalDragGestureRecognizer 通过 arena sweep 认领，
                                           // 走进 _onTopBarDrag* 的微拖拽收起路径（曾表现为「点击封面闪回」）。
@@ -2821,14 +2867,13 @@ class _FullPlayerState extends State<FullPlayer>
                                           height: PlayerWidePane.titleGap,
                                         ),
                                         // 歌名 / 艺人·专辑：横屏一律**居中**于封面下方，
-                                        // 宽度取封面布局盒 size（写真背景隐封面时退回整栏宽），
-                                        // 与封面同轴；常驻档再往下就是控制带，整列一起居中。
+                                        // 宽度取左栏内容宽，与下方进度尺一致；封面因高度
+                                        // 不足缩小时，长歌名仍可使用整行，不被封面边长卡住。
+                                        // 常驻档再往下就是控制带，整列一起居中。
                                         // Zen 与传输簇同源淡出：曲名/艺人·专辑也是 chrome，
                                         // 留在屏幕上会与「只剩封面与歌词」的 Zen 语义冲突。
                                         SizedBox(
-                                          width: hideArtworkForPhotoBg
-                                              ? null
-                                              : size,
+                                          width: constraints.maxWidth,
                                           child: _buildTitleBlockMorph(
                                             playerProvider,
                                             currentSong,
@@ -3069,7 +3114,7 @@ class _FullPlayerState extends State<FullPlayer>
                   child: Builder(
                     builder: (context) {
                       // 封面 + 曲名 +（常驻档的尺与播放键）共用同一个内容盒，
-                      // **水平居中**于左栏：内衬按栏宽取比例，四件贴同一条左右边线
+                      // 内衬按栏宽取比例。曲名与尺贴满内容宽，封面在盒内居中缩小
                       // （口径与 _buildLandscapeLayout 完全一致）。
                       return Padding(
                         padding: EdgeInsets.symmetric(
@@ -3082,19 +3127,15 @@ class _FullPlayerState extends State<FullPlayer>
                           animation: _zenAnimation,
                           builder: (context, _) => LayoutBuilder(
                           builder: (context, constraints) {
-                            // 正方形边长 = min(栏内宽, 栏内高 − chrome 实测预留)。
-                            // 不再封顶 380：封了顶封面就比横贯栏宽的进度尺窄一截，
-                            // 实测 1280×800 上会退回「封面 380 / 尺 464」的对不齐。
-                            final chrome = (bandInLeftPane
-                                ? PlayerWidePane.bandChrome()
-                                : _detachedControls
-                                ? PlayerWidePane.titleChrome()
-                                : PlayerWidePane.clusterChrome()) *
-                                (1 - _zenAnimation.value);
-                            final maxSize = PlayerWidePane.coverSize(
+                            // 正方形边长 = min(栏内宽, 栏内高 − chrome 实测预留)，
+                            // 与 _buildLandscapeLayout 共用 PlayerWidePane.wideCoverSide
+                            // （含 Zen 进度折算），不再封顶 380。
+                            final maxSize = PlayerWidePane.wideCoverSide(
                               innerWidth: constraints.maxWidth,
                               innerHeight: constraints.maxHeight,
-                              chrome: chrome,
+                              bandInLeftPane: bandInLeftPane,
+                              detachedControls: _detachedControls,
+                              zenProgress: _zenAnimation.value,
                             );
                             return Align(
                               alignment: Alignment.center,
@@ -3105,14 +3146,13 @@ class _FullPlayerState extends State<FullPlayer>
                                   // 封面：横屏 + 写真背景开启时隐藏（避免与背景写真重复）
                                   if (!hideArtworkForPhotoBg)
                                     Flexible(
-                                      // 与 _buildLandscapeLayout 同口径：封面按 maxSize 定方
-                                      // 正方形，与曲名/尺/播放键共用一条左右边线。
+                                      // 与 _buildLandscapeLayout 同口径：封面按 maxSize 定
+                                      // 正方形并居中，不限制曲名/进度尺的内容宽。
                                       child: SizedBox.square(
                                         dimension: maxSize,
                                         // 封面支持向下拖拽原路返回关闭播放器（横屏/pad 与竖屏一致），
                                         // 同时保留长按封面进入/退出 Zen 模式（按压内缩 + 引导提示）
-                                        child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
+                                        child: CoverPullGestureDetector(
                                           // 见上：no-op onTap 让静止点击被 Tap 识别器赢下竞技场，
                                           // 避免唯一竖向拖拽识别器把点击误判为微拖拽收起（「点击封面闪回」）。
                                           onTap: () {
@@ -3203,14 +3243,13 @@ class _FullPlayerState extends State<FullPlayer>
                                           height: PlayerWidePane.titleGap,
                                         ),
                                         // 歌名 / 艺人·专辑：横屏一律**居中**于封面下方，
-                                        // 宽度取封面布局盒 maxSize（写真背景隐封面时退回整栏宽），
-                                        // 与封面同轴；常驻档再往下就是控制带，整列一起居中。
+                                        // 宽度取左栏内容宽，与下方进度尺一致；封面因高度
+                                        // 不足缩小时，长歌名仍可使用整行，不被封面边长卡住。
+                                        // 常驻档再往下就是控制带，整列一起居中。
                                         // Zen 与传输簇同源淡出：曲名/艺人·专辑也是 chrome，
                                         // 留在屏幕上会与「只剩封面与歌词」的 Zen 语义冲突。
                                         SizedBox(
-                                          width: hideArtworkForPhotoBg
-                                              ? null
-                                              : maxSize,
+                                          width: constraints.maxWidth,
                                           child: _buildTitleBlockMorph(
                                             playerProvider,
                                             currentSong,
@@ -3440,7 +3479,7 @@ class _FullPlayerState extends State<FullPlayer>
               children: [
                 // 车机模式：面板不可收起，左侧按钮改为「退出车机模式」（二次确认）
                 if (widget.dockMode)
-                IconButton(
+                AppIconButton(
                   icon: const Icon(Icons.close_fullscreen),
                   tooltip: '退出车机模式',
                   onPressed: _confirmExitCarMode,
@@ -3555,19 +3594,16 @@ class _FullPlayerState extends State<FullPlayer>
   /// 顶栏尾部胶囊里的「音质」一格 —— 与睡眠定时、一起听、⋯ 共用同一颗连体背景。
   ///
   /// 它是**播放与输出面板的唯一入口**：投屏 / 音量 / 音质三件事同屏，所以这里
-  /// 点一下开面板（而不是旧音质弹窗），面板底部就是四档音质。本地歌曲屏蔽点击
-  /// （`onTap` 给 null，胶囊据此让整格不响应也不出涟漪）；长按仍是音量面板，
-  /// 与触屏旧口径一致，省一步打开面板。
+  /// 点一下开面板（而不是旧音质弹窗），面板底部就是四档音质。本地歌曲同样可点
+  /// （底部音质档位置灰只读）；长按仍是音量面板，与触屏旧口径一致。
   /// `collapseOnlyWithPeers` = 旁边还有睡眠/一起听时才缩成一颗音符。
   TopBarTrailingSegment _qualityTopBarSegment(PlayerProvider playerProvider) {
-    final song = playerProvider.currentSong;
-    final isLocal = song is Song && !song.isOnline;
     return TopBarTrailingSegment(
       icon: Icons.music_note,
       label: playerProvider.currentQualityLabel,
       semanticsLabel: '播放与输出',
       collapseOnlyWithPeers: true,
-      onTap: isLocal ? null : () => showPlaybackCenterSheet(context),
+      onTap: () => showPlaybackCenterSheet(context),
       onLongPress: () => _showVolumeDialog(playerProvider),
     );
   }
@@ -3710,8 +3746,10 @@ class _FullPlayerState extends State<FullPlayer>
       fallbackFilePath: song.localPath,
       fit: BoxFit.cover,
       iconSize: iconSize,
-      backgroundColor: colorScheme.surfaceContainerHighest,
-      iconColor: colorScheme.onSurfaceVariant,
+      // 无封面占位跟随莫奈/封面取色（与本地音乐列表同口径）：横滑邻居页
+      // 滑到当前页后就是主封面，退场层才用中性灰（见 crossfade 旧层）。
+      backgroundColor: colorScheme.primaryContainer,
+      iconColor: colorScheme.primary,
     );
   }
 
@@ -3763,32 +3801,39 @@ class _FullPlayerState extends State<FullPlayer>
     return SongDanmakuHost(
       cover: PlayerCoverShadow.wrap(
         shadowColor: colorScheme.shadow,
-        child: CoverSwitchPager(
-          key: _coverPagerKey,
-          side: side,
-          radius: kCoverMorphFullRadius,
-          pages: [
-            _buildPagerPage(
-              _pagerNeighborSong(player, -1),
-              colorScheme,
-              iconSize: iconSize,
-            ),
-            _buildCurrentPagerPage(
-              currentSong,
-              colorScheme,
-              iconSize: iconSize,
-              isPlaying: isPlaying,
-            ),
-            _buildPagerPage(
-              _pagerNeighborSong(player, 1),
-              colorScheme,
-              iconSize: iconSize,
-            ),
-          ],
-          canGoPrevious: _pagerNeighborSong(player, -1) != null,
-          canGoNext: _pagerNeighborSong(player, 1) != null,
-          onCommit: _onCoverPagerCommit,
-          onDragStarted: _onCoverPagerDragStarted,
+        // 「播放页封面滑动切歌」开关（设置 → 播放 → 列表与交互，默认开启）：
+        // 关掉只摘手势，pager 的 playChange/rebase 切歌过渡照旧。订阅镜像而非
+        // 读盘，设置页改完已打开的播放页即时生效，不必重进路由。
+        child: ValueListenableBuilder<bool>(
+          valueListenable: SettingsRepository.coverSwipeSwitchEnabled,
+          builder: (context, swipeEnabled, _) => CoverSwitchPager(
+            key: _coverPagerKey,
+            side: side,
+            radius: kCoverMorphFullRadius,
+            pages: [
+              _buildPagerPage(
+                _pagerNeighborSong(player, -1),
+                colorScheme,
+                iconSize: iconSize,
+              ),
+              _buildCurrentPagerPage(
+                currentSong,
+                colorScheme,
+                iconSize: iconSize,
+                isPlaying: isPlaying,
+              ),
+              _buildPagerPage(
+                _pagerNeighborSong(player, 1),
+                colorScheme,
+                iconSize: iconSize,
+              ),
+            ],
+            canGoPrevious: _pagerNeighborSong(player, -1) != null,
+            canGoNext: _pagerNeighborSong(player, 1) != null,
+            onCommit: _onCoverPagerCommit,
+            onDragStarted: _onCoverPagerDragStarted,
+            swipeEnabled: swipeEnabled,
+          ),
         ),
       ),
     );
@@ -3894,15 +3939,10 @@ class _FullPlayerState extends State<FullPlayer>
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final maxSize = (constraints.maxWidth - 32)
-                      .clamp(0.0, 380.0)
-                      .clamp(
-                        0.0,
-                        (constraints.maxHeight - 72).clamp(
-                          0.0,
-                          double.infinity,
-                        ),
-                      );
+                  final maxSize = PlayerWidePane.compactCoverSide(
+                    maxWidth: constraints.maxWidth,
+                    maxHeight: constraints.maxHeight,
+                  );
                   // 长按封面进入/退出 Zen 模式：精确 2000ms + 按压内缩与引导提示
                   return Center(
                     child: _wrapArtworkZenPress(
@@ -4208,17 +4248,19 @@ class _FullPlayerState extends State<FullPlayer>
                 const PlaybackStatusFeedback(),
                 // 与上方 tab 内容拉开距离：进度条拖动时时间标签会向上浮出 16px
                 SizedBox(height: isExpanded ? 4 : 8),
-                // P0: 进度条监听 positionNotifier（高频 200ms）+ provider（duration 等低频），
-                // 不再因 positionStream 触发 _buildControls 整体重建
+                // P0: 进度条只在低频变化（provider：duration 等 + 提示 notifier + 波浪开关）
+                // 时重建；高频 position 上报改由进度条内部 positionListenable 校准，
+                // 不再 5Hz 重建整棵 PlayerSeekBar widget
                 ListenableBuilder(
                   listenable: Listenable.merge([
-                    playerProvider.positionNotifier,
                     playerProvider,
                     // 进度条波浪回退开关：切换即重建进度条，不需要 setState
                     kSeekBarWaveEnabled,
                     // 「音频过渡中」提示：交叉淡化起止只改这一个 notifier，
                     // 不必让整页 provider 通知跟着走（见 playback_hint_pills.dart）
                     playerProvider.crossfadeActiveNotifier,
+                    // AutoMix 具体过渡文案（如对拍 BPM）：只在过渡起止变化
+                    playerProvider.automixHintNotifier,
                     // 「伴唱中」提示：伴唱开关只改这一个 notifier
                     playerProvider.accompanyActiveNotifier,
                     // 「伴唱加载中」提示：加载阶段只改这一个 notifier
@@ -4436,6 +4478,10 @@ class _FullPlayerState extends State<FullPlayer>
       position: position,
       duration: duration,
       isPlaying: playerProvider.isPlaying,
+      // 高频位置上报（~5Hz）只校准内部展示基准，不触发整棵进度条重建
+      positionListenable: playerProvider.positionNotifier,
+      // Zen 模式下控制 chrome 隐藏：显式告知不可见，停掉进度驱动/波浪节拍
+      visible: !_zenMode,
       // MD3 皮肤：3px 轨道 + 末端 stop indicator
       md3Style: true,
       // 设置项「进度条波浪起伏」：关闭即回退到直线形态（不订阅共享节拍）
@@ -4486,6 +4532,8 @@ class _FullPlayerState extends State<FullPlayer>
     final song = playerProvider.currentSong;
     // 根据歌曲来源（本地/在线）选择对应的收藏 Provider
     final isOnline = song is Song && song.isOnline;
+    // 云盘歌曲不显示红心（Song.supportsLibraryWrite：云盘 hash 写不进「我喜欢」）。
+    final canFavorite = song is Song && song.supportsLibraryWrite;
     final isFavorited =
         song != null &&
         (isOnline
@@ -4507,6 +4555,7 @@ class _FullPlayerState extends State<FullPlayer>
               icon: _playModeIcon(
                 playerProvider.shuffleEnabled,
                 playerProvider.loopMode,
+                playerProvider.heartbeatEnabled,
               ),
               color: _isDefaultPlayMode(playerProvider)
                   ? colorScheme.onSurfaceVariant
@@ -4515,6 +4564,15 @@ class _FullPlayerState extends State<FullPlayer>
                 AppHaptics.tick(HapticCategory.transport);
                 playerProvider.cyclePlayMode();
               },
+              onLongPress: () {
+                AppHaptics.tick(HapticCategory.transport);
+                showPlayModePickerSheet(
+                  context: context,
+                  currentMode: playerProvider.currentPlayMode,
+                  onSelected: playerProvider.selectPlayMode,
+                );
+              },
+              semanticLabel: '播放模式',
             ),
           ),
         ),
@@ -4543,19 +4601,18 @@ class _FullPlayerState extends State<FullPlayer>
             playerProvider.next();
           },
         ),
-        // 右端：收藏
+        // 右端：收藏（云盘歌曲不出现——云盘 hash 写不进「我喜欢」）
         Expanded(
           child: Align(
             alignment: Alignment.centerRight,
-            child: _buildEdgeAction(
-              debugLabel: 'tv/favorite',
-              icon: isFavorited ? Icons.favorite : Icons.favorite_border,
-              color: isFavorited
-                  ? colorScheme.error
-                  : colorScheme.onSurfaceVariant,
-              onTap: song == null
-                  ? null
-                  : () {
+            child: canFavorite
+                ? _buildEdgeAction(
+                    debugLabel: 'tv/favorite',
+                    icon: isFavorited ? Icons.favorite : Icons.favorite_border,
+                    color: isFavorited
+                        ? colorScheme.error
+                        : colorScheme.onSurfaceVariant,
+                    onTap: () {
                       if (isFavorited) {
                         AppHaptics.click(HapticCategory.transport);
                       } else {
@@ -4564,16 +4621,18 @@ class _FullPlayerState extends State<FullPlayer>
                       if (isOnline) {
                         context.read<FavoritesProvider>().toggleFavorite(song);
                       } else {
-                        context.read<LocalFavoritesProvider>().toggleFavorite(
-                          song.id,
-                        );
+                        context
+                            .read<LocalFavoritesProvider>()
+                            .toggleFavorite(song.id);
                       }
                     },
-              // 长按：在线歌曲弹出 AI 推荐歌曲面板
-              onLongPress: song != null && isOnline
-                  ? () => showAiRecommendSheet(context, song)
-                  : null,
-            ),
+                    // 长按：在线歌曲弹出 AI 推荐歌曲面板
+                    onLongPress: isOnline
+                        ? () => showAiRecommendSheet(context, song)
+                        : null,
+                  )
+                // 占位保持左右对称：中央传输行仍居中，不留一处空缺口。
+                : const SizedBox(width: 48, height: 48),
           ),
         ),
         ],
@@ -4582,17 +4641,18 @@ class _FullPlayerState extends State<FullPlayer>
   }
 
   /// 传输行两端的次要动作：48dp 圆形触达区，无容器背景。
-  /// 不挂 Tooltip：长按只执行长按动作（如收藏长按开 AI 推荐），不弹按钮说明。
+  /// 不挂 Tooltip（避免长按弹说明与长按动作冲突）；传 [semanticLabel] 时用
+  /// 单个 Semantics 节点提供读屏名称与点按/长按动作（InkWell 从语义树排除，不拆停点）。
   ///
   /// tv: TV 构建换 [TvPlayerEdgeAction]（`DpadFocusable` 单停点）——裸 `InkWell`
-  /// 在 TV 上落不下焦点（见该组件类注释）。非 TV 构建原样返回 `InkWell`，
-  /// 触屏路径零变化。
+  /// 在 TV 上落不下焦点（见该组件类注释）。非 TV 构建返回 `InkWell`。
   Widget _buildEdgeAction({
     required IconData icon,
     required Color color,
     VoidCallback? onTap,
     VoidCallback? onLongPress,
     String? debugLabel,
+    String? semanticLabel,
   }) {
     final body = SizedBox(
       width: 48,
@@ -4608,16 +4668,32 @@ class _FullPlayerState extends State<FullPlayer>
         onLongSelect: onLongPress,
       );
     }
-    return InkWell(
+    final inkWell = InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
       customBorder: const CircleBorder(),
       child: body,
     );
+    if (semanticLabel != null) {
+      return Semantics(
+        container: true,
+        button: true,
+        label: semanticLabel,
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: ExcludeSemantics(child: inkWell),
+      );
+    }
+    return inkWell;
   }
 
-  /// 合并后的播放模式图标：随机优先，其次看循环模式。
-  IconData _playModeIcon(bool shuffleEnabled, AppLoopMode loopMode) {
+  /// 合并后的播放模式图标：心动优先，其次随机，再看循环模式。
+  IconData _playModeIcon(
+    bool shuffleEnabled,
+    AppLoopMode loopMode,
+    bool heartbeatEnabled,
+  ) {
+    if (heartbeatEnabled) return Icons.favorite;
     if (shuffleEnabled) return Icons.shuffle;
     switch (loopMode) {
       case AppLoopMode.off:
@@ -4632,9 +4708,10 @@ class _FullPlayerState extends State<FullPlayer>
     }
   }
 
-  /// 默认模式（不循环、不随机）时按钮不着色，避免常态就有一处高亮。
+  /// 默认模式（不循环、不随机、非心动）时按钮不着色，避免常态就有一处高亮。
   bool _isDefaultPlayMode(PlayerProvider playerProvider) =>
       !playerProvider.shuffleEnabled &&
+      !playerProvider.heartbeatEnabled &&
       playerProvider.loopMode == AppLoopMode.off;
 
   /// 底部导航条 —— 只做页面切换这一件事（原先与倍速/收藏混装在一条胶囊里）。
@@ -4884,7 +4961,8 @@ class _FullPlayerState extends State<FullPlayer>
                                     onChangeEnd: (value) =>
                                         current.apply(playerProvider, value, persist: true),
                                   )
-                                : M3ESlider(
+                                : A11ySlider(
+                                  semanticLabel: '音量',
                                     value: volume,
                                     // 不传 divisions = 无级调节（无节点）
                                     decoration: const M3ESliderDecoration(
@@ -4964,12 +5042,39 @@ class _FullPlayerState extends State<FullPlayer>
     player.seek(lyricSeekPosition(timestamp, offsetMs: offset));
   }
 
+  /// 从“更多”菜单打开歌词分享，按当前播放位置预选歌词行。
+  void _openLyricsShare() {
+    final player = context.read<PlayerProvider>();
+    final song = player.currentSong;
+    if (song == null) return;
+    if (_isLoadingLyrics) {
+      showToast('歌词加载中');
+      return;
+    }
+    if (_lyricMetadata.isEmpty) {
+      showToast('暂无歌词');
+      return;
+    }
+    final candidates = prepareLyricsShareLines(_lyricMetadata);
+    final positionMs = _adjustedLyricPosition(
+      player.positionNotifier.value,
+      song,
+    ).inMilliseconds;
+    final current = lyricsShareCurrentIndex(candidates, positionMs);
+    showLyricsSharePage(
+      context: context,
+      song: song,
+      lyrics: _lyricMetadata,
+      initialIndex: current >= 0 ? current : null,
+    );
+  }
+
   void _showMoreMenu(BuildContext rootContext) {
     final song = context.read<PlayerProvider>().currentSong;
     if (song == null) return;
 
     // 动态标题原为 ListTile 文案（专辑名/歌手名截断），改宫格后不再需要。
-    showM3EModalBottomSheet(
+    showGlassM3EModalSheet(
       context: rootContext,
       isScrollControlled: true,
       sheetAnimationStyle: isWindowsDesktop
@@ -5031,7 +5136,9 @@ class _FullPlayerState extends State<FullPlayer>
                       showSongMatchSheet(rootContext, song);
                     },
                   ),
-                if (song.isOnline)
+                // 云盘歌曲不给「添加到歌单」：云盘 hash 不是官方曲库 hash，
+                // 加进去的歌单里也刷不出这条记录（见 Song.supportsLibraryWrite）。
+                if (song.isOnline && song.supportsLibraryWrite)
                   ListTile(
                     leading: const Icon(Icons.playlist_add),
                     title: const Text('添加到歌单'),
@@ -5040,6 +5147,14 @@ class _FullPlayerState extends State<FullPlayer>
                       showAddToPlaylistDialog(rootContext, song);
                     },
                   ),
+                ListTile(
+                  leading: const Icon(Icons.ios_share_rounded),
+                  title: const Text('分享歌词'),
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _openLyricsShare();
+                  },
+                ),
                 // 歌曲信息：安卓手机入口已移进「播放与输出」面板输出页的
                 // 「USB 独占」行（supportsUsbExclusive 门控，见
                 // playback_center_sheet.dart 的 UsbExclusiveTrayRow）；
@@ -5124,6 +5239,20 @@ class _FullPlayerState extends State<FullPlayer>
                                 showSongSheetSheet(rootContext, song);
                               },
                             ),
+                          // 歌词源：手动挑一个歌词版本（智能推荐 / 手动记忆）。
+                          // 手动选了版本时高亮，提示「这首歌不是默认歌词」。
+                          MenuActionCell(
+                            icon: Icons.lyrics_outlined,
+                            label: '歌词',
+                            active: context
+                                    .read<KugouProvider>()
+                                    .currentLyricCandidateKey !=
+                                null,
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              showLyricSourceSheet(rootContext, song);
+                            },
+                          ),
                         ],
                       ),
                       // 两行之间的分割线（与容器左右内边距对齐）
@@ -5137,10 +5266,11 @@ class _FullPlayerState extends State<FullPlayer>
                           alpha: 0.5,
                         ),
                       ),
-                      // 下行：均衡器 / 音效 / 定时关闭 / 播放速度。均衡器/音效依赖
+                      // 下行：均衡器 / 音效 / 定时关闭 / 播放速度 / 拉黑。均衡器/音效依赖
                       // EqualizerService 的 Android AudioSession 绑定，桌面端
                       // tryBind() 直接 return false（假成功），故桌面端整格隐藏。
                       // 播放速度原先是上面的 ListTile，收进这一行省一行高度。
+                      // 拉黑不另起一行，紧跟播放速度作为同一宫格单元。
                       // 投屏已移进「播放与输出」面板，这里不再重复（车机例外见下）。
                       Row(
                         children: [
@@ -5226,6 +5356,11 @@ class _FullPlayerState extends State<FullPlayer>
                               );
                             },
                           ),
+                          PlayerBlacklistSection(
+                            song: song,
+                            hostContext: rootContext,
+                            onCloseMenu: () => Navigator.pop(sheetContext),
+                          ),
                           // 车机面板没有「播放与输出」入口（~20% 宽的窄容器塞不下），
                           // 投屏只能留这一格；触屏形态一律走顶栏音质格打开的面板。
                           if (widget.dockMode)
@@ -5235,7 +5370,7 @@ class _FullPlayerState extends State<FullPlayer>
                               active: false,
                               onTap: () {
                                 Navigator.pop(sheetContext);
-                                showM3EModalBottomSheet(
+                                showGlassM3EModalSheet(
                                   context: rootContext,
                                   isScrollControlled: true,
                                   backgroundColor: Theme.of(
@@ -5273,7 +5408,7 @@ class _FullPlayerState extends State<FullPlayer>
 
   /// 界面设置：二级菜单弹层（歌词显示设置 / 评论设置 / 音乐频谱）。
   void _showMoreSettingsSheet(BuildContext rootContext) {
-    showM3EModalBottomSheet(
+    showGlassM3EModalSheet(
       context: rootContext,
       isScrollControlled: true,
       sheetAnimationStyle: isWindowsDesktop
@@ -5294,16 +5429,7 @@ class _FullPlayerState extends State<FullPlayer>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // MD3E 拖拽把手
-                  Container(
-                    width: 32,
-                    height: 4,
-                    margin: const EdgeInsets.only(top: 12, bottom: 4),
-                    decoration: BoxDecoration(
-                      color: colorScheme.outline.withValues(alpha: 0.4),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
+                  // 把手由玻璃 pane 提供，这里不再自绘。
                   Padding(
                     padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
                     child: Align(
@@ -5342,7 +5468,7 @@ class _FullPlayerState extends State<FullPlayer>
                   ),
                   // 歌手写真背景（原一级菜单开关收纳到二级菜单）
                   Consumer<ThemeProvider>(
-                    builder: (context, theme, _) => SwitchListTile(
+                    builder: (context, theme, _) => AppSwitchTile(
                       title: const Text('歌手写真背景'),
                       value: theme.useArtistPhotoBackground,
                       onChanged: theme.setUseArtistPhotoBackground,
@@ -5355,7 +5481,7 @@ class _FullPlayerState extends State<FullPlayer>
                   if (!kTvBuild)
                     ValueListenableBuilder<bool>(
                       valueListenable: SettingsRepository.songDanmakuEnabled,
-                      builder: (context, enabled, _) => SwitchListTile(
+                      builder: (context, enabled, _) => AppSwitchTile(
                         title: const Text('歌曲弹幕'),
                         subtitle: Text(
                           enabled
@@ -5372,7 +5498,7 @@ class _FullPlayerState extends State<FullPlayer>
                     ),
                   // 音乐频谱环绕：Android / Windows 都支持（同一套通道协议）
                   if (supportsMusicSpectrum)
-                    SwitchListTile(
+                    AppSwitchTile(
                       title: const Text('音乐频谱环绕'),
                       subtitle: Text(
                         _spectrumEnabled
@@ -5396,7 +5522,7 @@ class _FullPlayerState extends State<FullPlayer>
                     builder: (context, status, _) => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        SwitchListTile(
+                        AppSwitchTile(
                           title: const Text('专辑动态封面'),
                           subtitle: const Text('封面播放专辑动态封面短视频'),
                           value: _dynamicCoverEnabled,
@@ -5425,7 +5551,7 @@ class _FullPlayerState extends State<FullPlayer>
                     StatefulBuilder(
                       builder: (context, setSheetState) => FutureBuilder<bool>(
                         future: SettingsRepository().getDepthCoverEnabled(),
-                        builder: (context, snap) => SwitchListTile(
+                        builder: (context, snap) => AppSwitchTile(
                           title: const Text('3D 封面'),
                           value: snap.data ?? false,
                           onChanged: (v) {
@@ -5450,7 +5576,7 @@ class _FullPlayerState extends State<FullPlayer>
   /// 评论显示设置：调节楼主 / 楼中楼字体大小。
   /// 楼中楼字号 = 楼主 - 1（自动计算，不暴露独立设置）。
   void _showCommentDisplaySheet(BuildContext rootContext) {
-    showM3EModalBottomSheet(
+    showGlassM3EModalSheet(
       context: rootContext,
       isScrollControlled: true,
       backgroundColor: Theme.of(rootContext).colorScheme.surfaceContainerLow,
@@ -5468,17 +5594,6 @@ class _FullPlayerState extends State<FullPlayer>
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Center(
-                      child: Container(
-                        width: 32,
-                        height: 4,
-                        margin: const EdgeInsets.only(bottom: 12),
-                        decoration: BoxDecoration(
-                          color: colorScheme.outline.withValues(alpha: 0.4),
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ),
                     Text(
                       '评论显示设置',
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -5525,7 +5640,8 @@ class _FullPlayerState extends State<FullPlayer>
                             label: display.commentFontSize.toStringAsFixed(0),
                             onChanged: (v) => display.setCommentFontSize(v),
                           )
-                        : M3ESlider(
+                        : A11ySlider(
+                          semanticLabel: '评论字号',
                             value: display.commentFontSize,
                             min: 12.0,
                             max: 24.0,
@@ -5707,7 +5823,12 @@ class _FullPlayerState extends State<FullPlayer>
               final mode = _effectiveMd3DisplayMode(prefs);
               final on = prefs.showAuxiliary;
               return InkWell(
-                onTap: () => prefs.setShowAuxiliary(!on),
+                onTap: () {
+                  // 短按只切"显不显示"，**不动显示模式**：逐字罗马下关掉再打开
+                  // 仍是逐字罗马。模式与歌曲能力的对齐只在换歌/歌词加载完成时
+                  // 做一次（见 _syncSubLineModeToCapability），长按才是手动切换。
+                  prefs.setShowAuxiliary(!on);
+                },
                 onLongPress: _switchMd3LyricSubLineMode,
                 customBorder: const CircleBorder(),
                 child: SizedBox(
@@ -5734,6 +5855,20 @@ class _FullPlayerState extends State<FullPlayer>
     );
   }
 
+  /// 按当前歌曲的副行能力自动校正显示模式（翻译 / 罗马音）。
+  ///
+  /// 只在「换歌」或「翻译 / 罗马音有无变化」时执行一次：同一首歌内用户长按
+  /// 选定的模式保持不动，后续补包重新解析不会把用户的选择顶掉。
+  void _syncSubLineModeToCapability(String songId) {
+    final key = '$songId|$_hasTranslation|$_hasRoma';
+    if (key == _subLineModeSyncKey) return;
+    _subLineModeSyncKey = key;
+    Md3LyricPreferences.instance.syncDisplayModeToCapability(
+      hasTranslation: _hasTranslation,
+      hasRoma: _hasRoma,
+    );
+  }
+
   Md3LyricDisplayMode _effectiveMd3DisplayMode(Md3LyricPreferences prefs) {
     final preferred = prefs.displayMode;
     if (preferred == Md3LyricDisplayMode.translation && _hasTranslation) {
@@ -5742,9 +5877,11 @@ class _FullPlayerState extends State<FullPlayer>
     if (preferred == Md3LyricDisplayMode.roma && _hasRoma) {
       return preferred;
     }
-    return _hasTranslation
-        ? Md3LyricDisplayMode.translation
-        : Md3LyricDisplayMode.roma;
+    // 兜底：模式与当前歌曲能力不符时的安全值（两者都没有 → 翻译）。
+    return prefs.resolveDisplayMode(
+      hasTranslation: _hasTranslation,
+      hasRoma: _hasRoma,
+    );
   }
 
   void _switchMd3LyricSubLineMode() {
@@ -5772,7 +5909,7 @@ class _FullPlayerState extends State<FullPlayer>
   /// 弹出 MD3 风格播放页的歌词显示设置面板（字号/行间距/字体）。
   /// 与 Apple Music 风格的 `LyricPreferences` 完全独立。
   void _showLyricPreferencesSheet(BuildContext context) {
-    showM3EModalBottomSheet(
+    showGlassM3EModalSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,

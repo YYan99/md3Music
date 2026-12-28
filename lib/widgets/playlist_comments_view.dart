@@ -2,7 +2,7 @@ import 'comment_verification.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'tv_dropdown_menu.dart';
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
@@ -23,6 +23,7 @@ import '../modules/login/login_page.dart';
 import 'comment_composer.dart';
 import 'comment_image_grid.dart';
 import 'comment_image_viewer.dart';
+import 'glass/glass_dialog.dart';
 import 'md3_pull_to_refresh.dart';
 
 /// 楼层评论状态
@@ -438,16 +439,12 @@ class _PlaylistCommentsViewState extends State<PlaylistCommentsView> {
 
   /// 未登录时引导登录（与 channel_page 的既有交互保持一致）。
   Future<void> _promptLogin() async {
-    final go = await showDialog<bool>(
+    final go = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('请先登录'),
-        content: const Text('发表评论需要登录账号，是否前往登录？'),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
-          TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('去登录')),
-        ],
-      ),
+      title: '请先登录',
+      content: '发表评论需要登录账号，是否前往登录？',
+      confirmText: '去登录',
+      filled: false,
     );
     if (go != true || !mounted) return;
     await Navigator.of(context,
@@ -479,24 +476,13 @@ class _PlaylistCommentsViewState extends State<PlaylistCommentsView> {
     );
     if (args == null) return;
 
-    final errorColor = Theme.of(context).colorScheme.error;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showGlassConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除评论'),
-        content: const Text('删除后无法恢复，确定要删除这条评论吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(foregroundColor: errorColor),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+      title: '删除评论',
+      content: '删除后无法恢复，确定要删除这条评论吗？',
+      confirmText: '删除',
+      destructive: true,
+      filled: false,
     );
     if (confirmed != true || !mounted) return;
 

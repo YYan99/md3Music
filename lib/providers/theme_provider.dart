@@ -21,6 +21,7 @@ class ThemeProvider extends ChangeNotifier {
   static const String _coverDynamicKey = 'use_cover_dynamic_color';
   static const String _amStylePlayerKey = 'use_am_style_player';
   static const String _manualSeedKey = 'manual_seed_color';
+  static const Color defaultManualSeedColor = Color(0xFF8C4A00);
   static const String _oledBlackKey = 'use_oled_black';
   // 「显示大小」档位（安卓系统同名设置的语义，见 core/layout/ui_density.dart）
   static const String _displayScaleKey = 'ui_display_scale';
@@ -28,6 +29,35 @@ class ThemeProvider extends ChangeNotifier {
   static const String _legacyUiScaleKey = 'ui_scale';
   // 底部导航栏文字显示行为：始终显示 / 仅当前页 / 始终不显示
   static const String _navLabelBehaviorKey = 'nav_label_behavior';
+  // 侧边栏在当前平台默认宽度上的增量（dp），0 = 当前默认宽度。
+  static const String _railWidthAdjustmentKey = 'rail_width_adjustment';
+  static const double androidRailWidthMin = -50.0;
+  static const double androidRailWidthMax = 50.0;
+  static const double portableRailWidthMin = -100.0;
+  static const double portableRailWidthMax = 100.0;
+
+  static double minRailWidthAdjustmentFor({required bool isAndroid}) =>
+      isAndroid ? androidRailWidthMin : portableRailWidthMin;
+
+  static double maxRailWidthAdjustmentFor({required bool isAndroid}) =>
+      isAndroid ? androidRailWidthMax : portableRailWidthMax;
+
+  static double normalizeRailWidthAdjustment(
+    double value, {
+    required bool isAndroid,
+  }) {
+    return value
+        .clamp(
+          minRailWidthAdjustmentFor(isAndroid: isAndroid),
+          maxRailWidthAdjustmentFor(isAndroid: isAndroid),
+        )
+        .toDouble();
+  }
+
+  double get minRailWidthAdjustment =>
+      minRailWidthAdjustmentFor(isAndroid: Platform.isAndroid);
+  double get maxRailWidthAdjustment =>
+      maxRailWidthAdjustmentFor(isAndroid: Platform.isAndroid);
   static const String _fontSourceKey = 'font_source';
   static const String _customFontPathKey = 'custom_font_path';
   static const String _customTextColorKey = 'custom_text_color';
@@ -58,16 +88,18 @@ class ThemeProvider extends ChangeNotifier {
   // 开启且提取成功时优先级高于系统壁纸色（见 effectiveSeedColor）。
   bool _useCoverSeedColor = false;
   Color? _coverSeedColor;
-  bool _useAmStylePlayer = false;
+  bool _useAmStylePlayer = true;
   late final Future<void> amStylePlayerReady;
   late final Future<void> windowsSettingsReady;
-  Color? _manualSeedColor;
+  late final Future<void> backgroundSettingsReady;
+  Color? _manualSeedColor = defaultManualSeedColor;
   bool _useOledBlack = false;
   double _displayScale =
       defaultDisplayScaleForPlatform(defaultTargetPlatform);
   // 底部导航栏文字显示行为（默认始终不显示）
   NavigationDestinationLabelBehavior _navLabelBehavior =
       NavigationDestinationLabelBehavior.alwaysHide;
+  double _railWidthAdjustment = 0;
   // 字体来源（system / bundled（已废弃，等同 system）/ custom）
   FontSource _fontSource = FontSource.system;
   // 用户选择的字体文件路径（原生端拷贝到 filesDir 后的真实路径）
@@ -80,8 +112,10 @@ class ThemeProvider extends ChangeNotifier {
   double _artistPhotoOpacity = 0.55;
   // AM 风格播放器歌词双击跳转开关（默认关闭，开启后需双击歌词才能跳转位置）
   bool _lyricDoubleTapToJump = false;
-  // 自定义背景图片（全局界面背景）；默认关闭，开启后未选择图片时回落到内置默认壁纸
-  bool _useBackgroundImage = false;
+  // 自定义背景图片（全局界面背景）；默认开启，未选择图片时回落到内置默认壁纸
+  bool _useBackgroundImage = true;
+  // 预测性返回开启时强制屏蔽自定义背景（保留用户原开关偏好，关闭后恢复）。
+  bool _backgroundImageSuppressedByPredictiveBack = false;
   String? _backgroundImagePath;
   double _backgroundBlur = 20.0;
   // AM 播放器背景模糊（sigma 0~30，默认 30 = 原硬编码值）
@@ -109,6 +143,7 @@ class ThemeProvider extends ChangeNotifier {
   bool get useOledBlack => _useOledBlack;
   double get displayScale => _displayScale;
   NavigationDestinationLabelBehavior get navLabelBehavior => _navLabelBehavior;
+  double get railWidthAdjustment => _railWidthAdjustment;
   FontSource get fontSource => _fontSource;
   String? get customFontPath => _customFontPath;
   Color? get customTextColor => _customTextColor;
@@ -116,7 +151,18 @@ class ThemeProvider extends ChangeNotifier {
   int get artistPhotoInterval => _artistPhotoInterval;
   double get artistPhotoOpacity => _artistPhotoOpacity;
   bool get lyricDoubleTapToJump => _lyricDoubleTapToJump;
-  bool get useBackgroundImage => _useBackgroundImage;
+  /// 用户已保存的自定义背景开关偏好（不受预测性返回临时禁用影响）。
+  bool get useBackgroundImagePreference => _useBackgroundImage;
+
+  /// 实际生效的自定义背景开关：开启预测性返回手势时强制禁用，避免壁纸层
+  /// 与预测手势的透明页面转场叠加产生串影/白屏；关闭预测性返回后自动恢复。
+  bool get useBackgroundImage =>
+      _useBackgroundImage && !_backgroundImageSuppressedByPredictiveBack;
+
+  /// 当前是否因开启预测性返回而被临时禁用自定义背景。
+  bool get backgroundImageSuppressedByPredictiveBack =>
+      _backgroundImageSuppressedByPredictiveBack;
+
   String? get backgroundImagePath => _backgroundImagePath;
 
   /// 壁纸是否**用上了用户自己的图片**（而非内置默认壁纸）。
@@ -134,7 +180,7 @@ class ThemeProvider extends ChangeNotifier {
   /// 渲染分支，结果 Android 与Windows 两侧在"开关开 + 无图"时
   /// **完全不渲染壁纸层**，页面退回不透明纯色 —— 两条回归。
   bool get isBackgroundImageEffective {
-    if (!_useBackgroundImage) return false;
+    if (!useBackgroundImage) return false;
     final path = _backgroundImagePath;
     if (path == null || path.isEmpty) return false;
     // dart:io 不可用于 Web；这里只做存在性判断，失败时保守视为无效。
@@ -155,14 +201,14 @@ class ThemeProvider extends ChangeNotifier {
 
   /// 文字阴影是否实际生效：开关本身开启 **且** 已启用自定义背景图片。
   /// 未启用背景图时纯色主题自带足够对比度，阴影只会让文字发虚，故不生效。
-  bool get useTextShadowEffective => _useBackgroundImage && _useTextShadow;
+  bool get useTextShadowEffective => useBackgroundImage && _useTextShadow;
 
   /// 当前生效的种子色优先级：
   /// 1. 启用封面动态取色且提取成功 → 歌曲封面主色（可叠加系统主题色，封面优先）
   /// 2. 启用自定义背景图片且开启莫奈取色并取色成功 → 背景图片主色
   /// 3. 启用系统主题色且成功取到 → 系统主色
   /// 4. 用户手动选择非 null → 手动色
-  /// 5. 默认蓝色种子（[AppTheme.defaultSeedColor]）
+  /// 5. 默认种子色（[defaultManualSeedColor]）
   ///
   /// 封面取色开启但提取失败（[_coverSeedColor] 为 null，如无封面/本地图损坏）
   /// 时自然回落到后续级别，完成兜底。
@@ -170,17 +216,17 @@ class ThemeProvider extends ChangeNotifier {
     if (_useCoverSeedColor && _coverSeedColor != null) {
       return _coverSeedColor!;
     }
-    if (_useBackgroundImage && _useBackgroundMonet && _backgroundSeedColor != null) {
+    if (useBackgroundImage && _useBackgroundMonet && _backgroundSeedColor != null) {
       return _backgroundSeedColor!;
     }
     if (_useDynamicColor && _systemSeedColor != null) {
       return _systemSeedColor!;
     }
-    return _manualSeedColor ?? AppTheme.defaultSeedColor;
+    return _manualSeedColor ?? defaultManualSeedColor;
   }
 
   /// 当前生效的 fontFamily（传给 AppTheme）：
-  /// - [FontSource.system]：Windows 优先内置思源黑体，其他平台走系统字体链
+  /// - [FontSource.system]：Windows 优先内置 MD3MusicSans 字体，其他平台走系统字体链
   /// - [FontSource.bundled]：旧值等同 system（旧内置 SimHei 已移除）
   /// - [FontSource.custom]：返回 [_loadedCustomFontFamily]，
   ///   加载失败时降级为对应平台默认字体
@@ -211,6 +257,7 @@ class ThemeProvider extends ChangeNotifier {
     if (Platform.isWindows) {
       windowsSettingsReady = _loadWindowsSettings();
       amStylePlayerReady = windowsSettingsReady;
+      backgroundSettingsReady = windowsSettingsReady;
       return;
     }
     windowsSettingsReady = Future<void>.value();
@@ -222,23 +269,42 @@ class ThemeProvider extends ChangeNotifier {
     _loadOledBlack();
     _loadDisplayScale();
     _loadNavLabelBehavior();
+    _loadRailWidthAdjustment();
     _loadFontSource();
     _loadCustomTextColor();
     _loadArtistPhotoBackground();
     _loadLyricDoubleTapToJump();
-    _loadBackgroundImage();
+    backgroundSettingsReady = _loadBackgroundImage();
     _loadAmPlayerBlur();
     _loadEmphasizedTypography();
+    _loadColorSchemeVariant();
+  }
+
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  @override
+  void notifyListeners() {
+    // 异步偏好加载晚于销毁完成时，不再回调已 dispose 的监听者。
+    if (_disposed) return;
+    super.notifyListeners();
   }
 
   Future<void> _loadWindowsSettings() async {
     await Future.wait<void>([
       _loadThemeMode(), _loadDynamicColor(), _loadUseCoverSeedColor(),
       _loadAmStylePlayer(), _loadManualSeedColor(), _loadOledBlack(),
-      _loadDisplayScale(), _loadNavLabelBehavior(), _loadFontSource(),
+      _loadDisplayScale(), _loadNavLabelBehavior(),
+      _loadRailWidthAdjustment(), _loadFontSource(),
       _loadCustomTextColor(), _loadArtistPhotoBackground(),
       _loadLyricDoubleTapToJump(), _loadBackgroundImage(),
       _loadAmPlayerBlur(), _loadEmphasizedTypography(),
+      _loadColorSchemeVariant(),
     ]);
   }
 
@@ -247,8 +313,9 @@ class ThemeProvider extends ChangeNotifier {
     if (!Platform.isWindows) return;
     await windowsSettingsReady;
     _themeMode = ThemeMode.system;
-    _manualSeedColor = null;
+    _manualSeedColor = defaultManualSeedColor;
     _navLabelBehavior = NavigationDestinationLabelBehavior.alwaysHide;
+    _railWidthAdjustment = 0;
     _loadedCustomFontFamily = null;
     _backgroundSeedColor = null;
     _amPlayerBlur = 30.0;
@@ -328,14 +395,21 @@ class ThemeProvider extends ChangeNotifier {
   }
 
   /// 切换「使用系统主题色」开关。
+  ///
+  /// 与「封面动态取色」互斥：开启其中一个自动关闭另一个（取色来源只能有一个，
+  /// 两者同时开时用户无法从界面判断当前生效的是哪个）。持久化两处同步写入。
   Future<void> setUseDynamicColor(bool enabled) async {
-    if (_useDynamicColor == enabled) return;
+    if (_useDynamicColor == enabled && (!enabled || !_useCoverSeedColor)) return;
+    final prefs = await SharedPreferences.getInstance();
     _useDynamicColor = enabled;
+    if (enabled && _useCoverSeedColor) {
+      _useCoverSeedColor = false;
+      await prefs.setBool(_coverDynamicKey, false);
+    }
     if (enabled) {
       await _loadSystemColor();
     }
     notifyListeners();
-    final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_dynamicKey, enabled);
   }
 
@@ -348,14 +422,18 @@ class ThemeProvider extends ChangeNotifier {
 
   /// 切换「封面动态取色」开关。
   ///
-  /// 与「使用系统主题色」相互独立、可叠加；都开启时封面取色优先
-  /// （见 [effectiveSeedColor]）。关闭时不立即清空 [_coverSeedColor]，
-  /// 由优先级链天然忽略；切歌桥接仍会持续更新缓存色。
+  /// 与「使用系统主题色」互斥（见 [setUseDynamicColor]）：开启本项自动关闭
+  /// 系统主题色；关闭时不立即清空 [_coverSeedColor]，由优先级链天然忽略，
+  /// 切歌桥接仍会持续更新缓存色。
   Future<void> setUseCoverSeedColor(bool enabled) async {
-    if (_useCoverSeedColor == enabled) return;
-    _useCoverSeedColor = enabled;
-    notifyListeners();
+    if (_useCoverSeedColor == enabled && (!enabled || !_useDynamicColor)) return;
     final prefs = await SharedPreferences.getInstance();
+    _useCoverSeedColor = enabled;
+    if (enabled && _useDynamicColor) {
+      _useDynamicColor = false;
+      await prefs.setBool(_dynamicKey, false);
+    }
+    notifyListeners();
     await prefs.setBool(_coverDynamicKey, enabled);
   }
 
@@ -372,7 +450,7 @@ class ThemeProvider extends ChangeNotifier {
   /// 加载「Apple Music 风格播放页」开关持久化值，默认关闭。
   Future<void> _loadAmStylePlayer() async {
     final prefs = await SharedPreferences.getInstance();
-    _useAmStylePlayer = prefs.getBool(_amStylePlayerKey) ?? false;
+    _useAmStylePlayer = prefs.getBool(_amStylePlayerKey) ?? true;
     notifyListeners();
   }
 
@@ -448,13 +526,12 @@ class ThemeProvider extends ChangeNotifier {
   Future<void> _loadManualSeedColor() async {
     final prefs = await SharedPreferences.getInstance();
     final value = prefs.getInt(_manualSeedKey);
-    if (value != null) {
-      _manualSeedColor = Color(value);
-      notifyListeners();
-    }
+    _manualSeedColor =
+        value != null ? Color(value) : defaultManualSeedColor;
+    notifyListeners();
   }
 
-  /// 设置手动种子色。传 null 清除（回退默认紫色）。
+  /// 设置手动种子色。传 null 清除（回退默认种子色）。
   Future<void> setManualSeedColor(Color? color) async {
     if (_manualSeedColor == color) return;
     _manualSeedColor = color;
@@ -498,6 +575,27 @@ class ThemeProvider extends ChangeNotifier {
     _emphasizedTypography = enabled;
     notifyListeners();
     await SettingsRepository().setEmphasizedTypographyEnabled(enabled);
+  }
+
+  /// MD3E 配色风格（`DynamicSchemeVariant`）。
+  ///
+  /// 默认 [AppTheme.defaultSchemeVariant]（`tonalSpot`），与改造前观感逐值一致。
+  DynamicSchemeVariant get colorSchemeVariant => _colorSchemeVariant;
+  DynamicSchemeVariant _colorSchemeVariant = AppTheme.defaultSchemeVariant;
+
+  /// 加载配色风格；下标越界时由 [AppTheme.schemeVariantFromIndex] 回落默认档。
+  Future<void> _loadColorSchemeVariant() async {
+    final index = await SettingsRepository().getColorSchemeVariantIndex();
+    _colorSchemeVariant = AppTheme.schemeVariantFromIndex(index);
+    notifyListeners();
+  }
+
+  /// 切换配色风格并持久化（存枚举下标）。
+  Future<void> setColorSchemeVariant(DynamicSchemeVariant variant) async {
+    if (_colorSchemeVariant == variant) return;
+    _colorSchemeVariant = variant;
+    notifyListeners();
+    await SettingsRepository().setColorSchemeVariantIndex(variant.index);
   }
 
   /// 加载「显示大小」档位；各平台默认 1.00x，保留用户手动保存的档位。
@@ -562,6 +660,29 @@ class ThemeProvider extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_navLabelBehaviorKey, value.name);
+  }
+
+  Future<void> _loadRailWidthAdjustment() async {
+    final prefs = await SharedPreferences.getInstance();
+    _railWidthAdjustment = normalizeRailWidthAdjustment(
+      prefs.getDouble(_railWidthAdjustmentKey) ?? 0,
+      isAndroid: Platform.isAndroid,
+    );
+    notifyListeners();
+  }
+
+  /// 侧边栏宽度增量：0 = 当前平台默认宽度。
+  /// Android 范围 -50~+50dp，Windows 便携版等其他平台 -100~+100dp。
+  Future<void> setRailWidthAdjustment(double value) async {
+    final clamped = normalizeRailWidthAdjustment(
+      value,
+      isAndroid: Platform.isAndroid,
+    );
+    if (_railWidthAdjustment == clamped) return;
+    _railWidthAdjustment = clamped;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_railWidthAdjustmentKey, clamped);
   }
 
   void toggleTheme() {
@@ -635,8 +756,8 @@ class ThemeProvider extends ChangeNotifier {
   /// 设置自定义字体文件路径并立即尝试加载注册。
   /// 传 null 清除路径并卸载已加载的字体（实际效果降级到 system）。
   ///
-  /// **不能**用 `if (_customFontPath == path) return;` 短路：Windows 端选字体
-  /// 统一落到 `fonts/user_custom.<ext>` 这个**固定文件名**，用户连续换字体
+  /// **不能**用 `if (_customFontPath == path) return;` 短路：Windows 端每次选字体
+  /// 会生成带时间戳的新路径，但 Android 端同一功能落盘文件名固定，连续换字体
   /// 时新旧路径完全相同 → 短路命中后直接返回，新字体永远注册不上，
   /// 表现为"第二次选还是第一次那个字体"。故路径相同也强制重新加载注册。
   Future<void> setCustomFontPath(String? path) async {
@@ -682,7 +803,7 @@ class ThemeProvider extends ChangeNotifier {
   /// 默认关闭（无用户图片时用内置默认壁纸）/ 莫奈取色默认开启 / 文字阴影默认开启。
   Future<void> _loadBackgroundImage() async {
     final prefs = await SharedPreferences.getInstance();
-    _useBackgroundImage = prefs.getBool(_bgImageEnabledKey) ?? false;
+    _useBackgroundImage = prefs.getBool(_bgImageEnabledKey) ?? true;
     _backgroundImagePath = prefs.getString(_bgImagePathKey);
     _backgroundBlur = prefs.getDouble(_bgBlurKey) ?? 20.0;
     _backgroundOpacity = prefs.getDouble(_bgOpacityKey) ?? 0.2;
@@ -710,6 +831,13 @@ class ThemeProvider extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_bgImageEnabledKey, enabled);
+  }
+
+  /// 由应用根同步：开启预测性返回时屏蔽自定义背景，关闭后恢复原偏好。
+  void setBackgroundImageSuppressedByPredictiveBack(bool suppressed) {
+    if (_backgroundImageSuppressedByPredictiveBack == suppressed) return;
+    _backgroundImageSuppressedByPredictiveBack = suppressed;
+    notifyListeners();
   }
 
   /// 切换「按背景图莫奈取色」开关（默认开启）。

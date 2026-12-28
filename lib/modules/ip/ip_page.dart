@@ -1,11 +1,13 @@
+import '../../core/glass/glass_mode.dart';
 import '../../core/layout/adaptive_navigator.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:provider/provider.dart';
 import 'package:m3e_core/m3e_core.dart';
 import '../../widgets/md3_pull_to_refresh.dart';
 
 import '../../core/theme/app_dimens.dart';
+import '../../core/utils/artwork_url.dart';
 import '../../core/utils/app_toast.dart';
 import '../../data/models/playlist.dart';
 import '../../providers/kugou_provider.dart';
@@ -71,9 +73,19 @@ class _IpPageState extends State<IpPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 液态玻璃开关翻转（含冷启动从持久化载入）时本页必须自己重建：
+    // GlassLayer 只换宿主 Scope，缓存的页面子树不会重跑 build。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     return Scaffold(
+      extendBodyBehindAppBar: appBarFloats(context),
       appBar: ScrollAwareAppBar(
         title: '编辑精选',
         // 有壁纸时顶栏完全透明（与发现页一致），无壁纸时恒不透明 surface
@@ -81,7 +93,11 @@ class _IpPageState extends State<IpPage> {
         scrollController: _scrollController,
       ),
       body: _isLoading
-          ? const Center(child: M3ELoadingIndicator())
+          ? Padding(
+              // 液态玻璃：body 延伸到顶栏下，加载态也要让出顶栏高度。
+              padding: EdgeInsets.only(top: glassTopContentInsetWithMask(context)),
+              child: const Center(child: M3ELoadingIndicator()),
+            )
           : Selector<KugouProvider, (List<dynamic>, List<dynamic>)>(
               selector: (_, kugou) =>
                   (_listOf(kugou.ipHomeData), _listOf(kugou.ipZoneData)),
@@ -89,9 +105,12 @@ class _IpPageState extends State<IpPage> {
                 final picks = lists.$1;
                 final zones = lists.$2;
                 if (picks.isEmpty && zones.isEmpty) {
-                  return Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                  return Padding(
+                    // 液态玻璃：body 延伸到顶栏下，空态也要让出顶栏高度。
+                    padding: EdgeInsets.only(top: glassTopContentInsetWithMask(context)),
+                    child: Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         Icon(
                           Icons.edit_note,
@@ -114,7 +133,8 @@ class _IpPageState extends State<IpPage> {
                           },
                           child: const Text('重试'),
                         ),
-                      ],
+                        ],
+                      ),
                     ),
                   );
                 }
@@ -122,7 +142,12 @@ class _IpPageState extends State<IpPage> {
                   onRefresh: _load,
                   child: ListView(
                     controller: _scrollController,
-                    padding: const EdgeInsets.only(bottom: 24),
+                    // 液态玻璃：显式 padding 关掉自动补白，补顶栏 / 底栏让位。
+                    // 顶部与发现页二级页同口径：顶栏高 + 2×遮罩 overhang。
+                    padding: EdgeInsets.only(
+                      top: glassTopContentInsetWithMask(context),
+                      bottom: glassBottomContentInset(context, min: 24),
+                    ),
                     children: [
                       if (picks.isNotEmpty)
                         _buildPicksSection(context, cs, tt, picks),
@@ -349,7 +374,9 @@ class _IpPageState extends State<IpPage> {
         }
       }
     }
-    return raw?.replaceAll('{size}', '400');
+    return raw == null
+        ? null
+        : resolveArtworkUriForPlatform(raw, fallbackSize: 400);
   }
 
   /// ip_id：extra/顶层优先（Rust 端 /ip/zone 会写入顶层 ip_id）；

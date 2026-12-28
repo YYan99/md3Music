@@ -1,11 +1,13 @@
+import '../../core/glass/glass_mode.dart';
 import '../../core/layout/adaptive_navigator.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dpad/dpad.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
 
 import '../../data/models/album.dart';
+import '../../data/models/song.dart';
 import '../player/secondary_mini_player.dart';
 import '../../widgets/song_list_item.dart';
 import '../../providers/player_provider.dart';
@@ -19,6 +21,8 @@ import '../../widgets/album_card.dart';
 import '../../widgets/compact_album_grid.dart';
 import '../../widgets/pinchable_grid_view.dart';
 import '../../widgets/playlist_cover_hero.dart';
+import '../../widgets/m3e_split_sheet.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 import '../playlist/playlist_page.dart';
 import '../charts/charts_page.dart';
 
@@ -62,34 +66,14 @@ class _MusicExploreSectionsState extends State<MusicExploreSections> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // 入口不放进任何数据 Selector，首次打开和请求失败时也始终可见。
-        const SearchSectionHeader(title: '探索音乐'),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-          child: Wrap(
-            spacing: AppSpacing.sm,
-            children: [
-              _buildExploreEntry('热门歌单', Icons.queue_music,
-                  (_) => const PlaylistBrowsePage()),
-              _buildExploreEntry('排行榜', Icons.leaderboard,
-                  (_) => const ChartsPage()),
-            ],
-          ),
-        ),
+        // 「探索音乐」入口区已移除：它只是「热门歌单 / 排行榜」两个跳转按钮，
+        // 而这两个目标各自在下方的区块标题右侧就是「查看全部」，入口重复。
+        // 删掉后上方直接进入主题歌单，纵向省掉约 88dp。
         _buildThemeSection(),
         _buildPlaylistSection(),
         _buildRankSection(),
         const Gap(AppSpacing.sm),
       ],
-    );
-  }
-
-  Widget _buildExploreEntry(String label, IconData icon, WidgetBuilder page) {
-    void open() => AdaptiveNav.openDetail(context, page);
-    return TvCardFocus(
-      onSelect: open,
-      debugLabel: 'explore-entry-$label',
-      child: SearchSectionAction(icon: icon, label: label, onTap: open),
     );
   }
 
@@ -213,6 +197,8 @@ class _MusicExploreSectionsState extends State<MusicExploreSections> {
               onTap: (i) => AdaptiveNav.openDetail(context,
                 (_) => PlaylistPage(playlist: plist[i].toPlaylist()),
               ),
+              // 8 个（默认 6）：宽屏 4 列时 6 个会排成 1.5 行、第二行只填一半。
+              maxItems: 8,
               regionKey: 'tv/explore-hot-playlists',
             ),
           ],
@@ -243,6 +229,8 @@ class _MusicExploreSectionsState extends State<MusicExploreSections> {
                     rankName: ranks[i].name,
                 ),
               ),
+              // 同上：8 个恰好两行排满。
+              maxItems: 8,
               regionKey: 'tv/explore-ranks',
             ),
           ],
@@ -280,11 +268,20 @@ class _PlaylistBrowsePageState extends State<PlaylistBrowsePage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('热门歌单')),
-      body: _isLoading
-          ? const Center(child: M3ELoadingIndicator())
-          : Selector<KugouProvider, List<KugouPlaylistBrief>>(
+    // 液态玻璃：与发现页二级页同款——顶栏浮起 + alpha 遮罩，开关翻转时
+    // 订阅重建，网格顶部留白 = 顶栏高 + 2×遮罩 overhang。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) {
+        return Scaffold(
+          extendBodyBehindAppBar: appBarFloats(context),
+          appBar: ScrollAwareAppBar(
+            title: '热门歌单',
+            opaque: true,
+          ),
+          body: _isLoading
+              ? const Center(child: M3ELoadingIndicator())
+              : Selector<KugouProvider, List<KugouPlaylistBrief>>(
               selector: (_, kugou) => kugou.playlistList,
               builder: (context, list, _) {
                 if (list.isEmpty) return const Center(child: Text('暂无数据'));
@@ -299,7 +296,10 @@ class _PlaylistBrowsePageState extends State<PlaylistBrowsePage> {
                   horizontalEdge: DpadEdgeBehavior.leave,
                   child: PinchableGridView(
                     padding: EdgeInsets.fromLTRB(
-                      AppSpacing.lg, AppSpacing.lg, AppSpacing.lg,
+                      AppSpacing.lg,
+                      // 顶部留白 = 顶栏高 + 2×遮罩 overhang，与发现页同口径。
+                      glassTopContentInsetWithMask(context),
+                      AppSpacing.lg,
                       AppSpacing.lg + MediaQuery.paddingOf(context).bottom,
                     ),
                     // 0.8 与搜索结果卡、专辑浏览卡统一（浏览页已验证值）。
@@ -329,6 +329,8 @@ class _PlaylistBrowsePageState extends State<PlaylistBrowsePage> {
                 );
               },
             ),
+        );
+      },
     );
   }
 }
@@ -357,8 +359,53 @@ class _RankDetailPageState extends State<RankDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    // 液态玻璃 / 毛玻璃开关翻转时本页必须自己重建（同 charts_page 的教训）。
+    return ListenableBuilder(
+      listenable: kLiquidGlassEnabled,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
+    // 顶部内衬取 State 的 context（Scaffold 之上），body 子树的
+    // viewPadding.top 会被清零，少算状态栏。
+    final double inset = glassTopContentInsetWithMask(context);
+    final double listTop = inset > AppSpacing.lg ? inset : AppSpacing.lg;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.rankName)),
+      extendBodyBehindAppBar: appBarFloats(context),
+      // 播放全部 / 随机播放：与 charts_page 的榜单歌曲页同款（本页原先同样
+      // 没有整表播放入口）。两页形态必须一致，否则同一个榜单从不同入口进
+      // 会看到两种顶栏。
+      appBar: ScrollAwareAppBar(
+        title: widget.rankName,
+        actions: [
+          Selector<KugouProvider, List<KugouSongDetail>>(
+            selector: (_, kugou) => kugou.rankSongs,
+            builder: (context, songs, _) {
+              if (songs.isEmpty) return const SizedBox.shrink();
+              final list = songs.map((e) => e.toSong()).toList();
+              return SplitPlayAllEntry(
+                onPlayAll: () => context
+                    .read<PlayerProvider>()
+                    .playOnlinePlaylist(list, 0),
+                actions: [
+                  SplitEntryAction(
+                    value: 'shuffle',
+                    icon: Icons.shuffle,
+                    label: '随机播放',
+                    onTap: () {
+                      final shuffled = List<Song>.from(list)..shuffle();
+                      context
+                          .read<PlayerProvider>()
+                          .playOnlinePlaylist(shuffled, 0);
+                    },
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
       body: SecondaryMiniPlayerHost(
         child: _isLoading
           ? const Center(child: M3ELoadingIndicator())
@@ -391,7 +438,7 @@ class _RankDetailPageState extends State<RankDetailPage> {
                   horizontalEdge: DpadEdgeBehavior.leave,
                   child: ListView.builder(
                     padding: EdgeInsets.fromLTRB(
-                      AppSpacing.lg, AppSpacing.lg, AppSpacing.lg,
+                      AppSpacing.lg, listTop, AppSpacing.lg,
                       AppSpacing.lg + MediaQuery.paddingOf(context).bottom,
                     ),
                     itemCount: songs.length,

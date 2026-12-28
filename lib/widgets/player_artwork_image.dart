@@ -6,9 +6,15 @@ import 'dart:ui' as ui;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../core/platform_capabilities.dart';
+import '../core/services/artwork_quality_gate.dart';
 import '../core/services/local_artwork_cache.dart';
+import '../core/utils/artwork_url.dart';
 import '../core/utils/local_media_path.dart';
 import '../providers/song_match_provider.dart';
+
+export '../core/utils/artwork_url.dart'
+    show kPlayerArtworkHighResolution, playerArtworkDisplayUri;
 
 /// 播放器专用封面图组件，支持所有 artworkUri 类型。
 ///
@@ -34,6 +40,18 @@ class PlayerArtworkImage extends StatefulWidget {
   /// 是否填充父容器（不指定固定尺寸）
   final bool isFill;
 
+  /// 是否允许把酷狗 400 档封面升级为播放页 1440 档。
+  /// 播放列表等小封面可关闭；播放页大图、背景与封面形变默认开启。
+  final bool highResolution;
+
+  /// 解码档位改按这个逻辑宽度计算，不传则用布局约束宽度。
+  ///
+  /// 供封面形变飞行层使用：暂停态飞行层盒子是 0.85× 的视觉尺寸，而播放页真实
+  /// 封面在 `AnimatedScale` 内层、始终按布局满尺寸解码。飞行层传布局满尺寸宽度，
+  /// 两边才落在同一个 `ResizeImage` 缓存键上（落地换手不再重新解码）。
+  /// 非有限值或 ≤0 时回退布局约束宽度。
+  final double? decodeLogicalWidth;
+
   /// 占位符 icon 大小
   final double? iconSize;
 
@@ -49,6 +67,8 @@ class PlayerArtworkImage extends StatefulWidget {
     this.fallbackFilePath,
     this.fit = BoxFit.cover,
     this.isFill = false,
+    this.highResolution = true,
+    this.decodeLogicalWidth,
     this.iconSize,
     this.backgroundColor,
     this.iconColor,
@@ -83,15 +103,64 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
   Timer? _retryTimer;
   String? _requestedUri;
 
+  /// 持续弱网/高清地址失败后回退到原始 URL（通常是已缓存的 400 档）。
+  bool _fallbackToOriginalUri = false;
+  bool _fallbackScheduled = false;
+
+  /// 音频 ready 后允许升级；高清失败回落原 URL 前不清掉这个标记。
+  bool _highResolutionRequested = false;
+
+  /// Windows 默认所有封面直接请求 1440，不等音频 ready 门控；
+  /// Android 仍按原有「先 400，ready 后升级」规则。
+  bool get _wantsHighResolution =>
+      (isWindowsDesktop || widget.highResolution) &&
+      _highResolutionRequested &&
+      !artwork400OnlyEnabled.value &&
+      !_fallbackToOriginalUri;
+
+  /// Windows 上入口 URL 可能已是 1440（解析器提前升级），内部仍以 400 为
+  /// 低档基准，供用户 400 开关与高清失败兜底使用；Android 保持原样。
+  ///
+  /// 与 [playerArtworkSourceUriFor] 同源，预热/就绪探测共用一份基准。
+  String _sourceUriFor(String rawUri) => playerArtworkSourceUriFor(rawUri);
+
   void _noteUriChanged() {
     if (widget.artworkUri != _attemptUri) {
       _attemptUri = widget.artworkUri;
       _attempt = 0;
       _retryScheduled = false;
       _requestedUri = null;
+      _fallbackToOriginalUri = false;
+      _fallbackScheduled = false;
+      _highResolutionRequested = isWindowsDesktop
+          ? true
+          : widget.highResolution &&
+              artworkHighResolutionAllowed.value &&
+              !artwork400OnlyEnabled.value;
       _retryTimer?.cancel();
       _retryTimer = null;
     }
+  }
+
+  void _scheduleOriginalUriFallback(String failedUri, String originalUri) {
+    if (_fallbackToOriginalUri ||
+        _fallbackScheduled ||
+        failedUri == originalUri ||
+        _attempt < _maxHttpAttempts - 1) {
+      return;
+    }
+    _fallbackScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _requestedUri != failedUri) return;
+      setState(() {
+        _fallbackToOriginalUri = true;
+        _fallbackScheduled = false;
+        _attempt = 0;
+        _retryScheduled = false;
+        _retryTimer?.cancel();
+        _retryTimer = null;
+      });
+    });
   }
 
   void _scheduleHttpRetry(String uri) {
@@ -106,7 +175,57 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    artworkHighResolutionAllowed.addListener(_onAudioReadyChanged);
+    artwork400OnlyEnabled.addListener(_on400OnlyChanged);
+    if (isWindowsDesktop ||
+        (widget.highResolution &&
+            artworkHighResolutionAllowed.value &&
+            !artwork400OnlyEnabled.value)) {
+      _highResolutionRequested = true;
+    }
+  }
+
+  void _onAudioReadyChanged() {
+    if (!mounted ||
+        !widget.highResolution ||
+        !artworkHighResolutionAllowed.value ||
+        artwork400OnlyEnabled.value ||
+        _highResolutionRequested) {
+      return;
+    }
+    setState(() => _highResolutionRequested = true);
+  }
+
+  void _on400OnlyChanged() {
+    if (!mounted || (!isWindowsDesktop && !widget.highResolution)) return;
+    if (artwork400OnlyEnabled.value) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      _retryScheduled = false;
+      setState(() {});
+      return;
+    }
+    setState(() {
+      // 用户手动恢复高清时，允许此前因持续弱网回落的封面再试一次。
+      _fallbackToOriginalUri = false;
+      _fallbackScheduled = false;
+      _attempt = 0;
+      _retryScheduled = false;
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      // 若当前仍在装载/缓冲，继续保持 400，等 ready 信号再升级；
+      // Windows 默认直取 1440，不受音频 ready 门控影响。
+      _highResolutionRequested =
+          isWindowsDesktop ? true : artworkHighResolutionAllowed.value;
+    });
+  }
+
+  @override
   void dispose() {
+    artworkHighResolutionAllowed.removeListener(_onAudioReadyChanged);
+    artwork400OnlyEnabled.removeListener(_on400OnlyChanged);
     _retryTimer?.cancel();
     _retryTimer = null;
     super.dispose();
@@ -186,18 +305,27 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
     }
     // 内嵌封面缺失或偏好在线：用匹配到的在线封面
     if (hasMatchedUri) {
-      _requestedUri = matchedUri;
+      final sourceUri = _sourceUriFor(matchedUri);
+      final displayUri = playerArtworkDisplayUri(
+        sourceUri,
+        highResolution: _wantsHighResolution,
+      )!;
+      _requestedUri = displayUri;
       return CachedNetworkImage(
-        key: ValueKey('matched:$matchedUri#${_attempt}'),
-        imageUrl: matchedUri,
+        key: ValueKey('matched:$displayUri#$_attempt'),
+        imageUrl: displayUri,
         width: widget.isFill ? double.infinity : null,
         height: widget.isFill ? double.infinity : null,
         fit: widget.fit,
         memCacheWidth: decodeWidth,
-        placeholder: (_, _) => _placeholder(bg, icon, iSize),
+        placeholder: (_, _) =>
+            displayUri != sourceUri && !isWindowsDesktop
+                ? _originalNetworkCover(sourceUri, decodeWidth, bg, icon, iSize)
+                : _placeholder(bg, icon, iSize),
         errorWidget: (_, _, _) {
-          // 在线封面加载失败：核对一次（同 URI 至多一次重试），再失败回落内嵌
-          _scheduleHttpRetry(matchedUri);
+          // 在线封面加载失败：高清档先回退原 400，再按原策略重试/回落内嵌。
+          _scheduleOriginalUriFallback(displayUri, sourceUri);
+          _scheduleHttpRetry(displayUri);
           if (_embeddedBytes != null) {
             return Image.memory(
               _embeddedBytes!,
@@ -205,6 +333,15 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
               height: widget.isFill ? double.infinity : null,
               fit: widget.fit,
               cacheWidth: decodeWidth,
+            );
+          }
+          if (displayUri != sourceUri) {
+            return _originalNetworkCover(
+              sourceUri,
+              decodeWidth,
+              bg,
+              icon,
+              iSize,
             );
           }
           return _placeholder(bg, icon, iSize);
@@ -245,10 +382,17 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
         final double dpr = MediaQuery.devicePixelRatioOf(context);
         // 无界约束（如 Row 里的裸子项）退回屏幕宽度：宁可按大解，
         // 也不能按 0 解（ResizeImage 的目标为 0 会解出空图）。
-        final double logicalWidth = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : MediaQuery.sizeOf(context).width;
-        return _buildArtwork(context, _decodeTierFor(logicalWidth * dpr));
+        // 显式传了 decodeLogicalWidth（飞行层按布局满尺寸解码）时优先用它。
+        final double? overrideWidth = widget.decodeLogicalWidth;
+        final double logicalWidth = overrideWidth != null &&
+                overrideWidth.isFinite &&
+                overrideWidth > 0
+            ? overrideWidth
+            : constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : MediaQuery.sizeOf(context).width;
+        final decodeWidth = _decodeTierFor(logicalWidth * dpr);
+        return _buildArtwork(context, decodeWidth);
       },
     );
   }
@@ -258,8 +402,8 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
     _noteUriChanged();
     final cs = Theme.of(context).colorScheme;
     final uri = widget.artworkUri;
-    final bg = widget.backgroundColor ?? cs.surfaceContainerHighest;
-    final icon = widget.iconColor ?? cs.onSurfaceVariant;
+    final bg = widget.backgroundColor ?? cs.primaryContainer;
+    final icon = widget.iconColor ?? cs.primary;
     final iSize = widget.iconSize ?? 48;
 
     // 无 URI：尝试用 fallbackFilePath 读内嵌封面，否则显示占位符
@@ -335,18 +479,44 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
 
     // http(s):// 在线封面：用 CachedNetworkImage（带磁盘缓存）
     if (uri.startsWith('http://') || uri.startsWith('https://')) {
-      _requestedUri = uri;
+      final sourceUri = _sourceUriFor(uri);
+      final displayUri = playerArtworkDisplayUri(
+        sourceUri,
+        highResolution: _wantsHighResolution,
+      )!;
+      _requestedUri = displayUri;
       return CachedNetworkImage(
         // v37：自愈重试——失败换 Key 重新 resolve（网络失败不入缓存）
-        key: ValueKey('net:$uri#${_attempt}'),
-        imageUrl: uri,
+        key: ValueKey('net:$displayUri#$_attempt'),
+        imageUrl: displayUri,
         width: widget.isFill ? double.infinity : null,
         height: widget.isFill ? double.infinity : null,
         fit: widget.fit,
         memCacheWidth: decodeWidth,
-        placeholder: (_, _) => _placeholder(bg, icon, iSize),
+        // Windows 默认直接请求 1440，不再先加载 400 占位图；只有高清失败后
+        // 才由 errorWidget 兜底回退到 400。
+        placeholder: (_, _) =>
+            displayUri != sourceUri && !isWindowsDesktop
+                ? _originalNetworkCover(
+                    sourceUri,
+                    decodeWidth,
+                    bg,
+                    icon,
+                    iSize,
+                  )
+                : _placeholder(bg, icon, iSize),
         errorWidget: (_, _, _) {
-          _scheduleHttpRetry(uri);
+          _scheduleOriginalUriFallback(displayUri, sourceUri);
+          _scheduleHttpRetry(displayUri);
+          if (displayUri != sourceUri) {
+            return _originalNetworkCover(
+              sourceUri,
+              decodeWidth,
+              bg,
+              icon,
+              iSize,
+            );
+          }
           return _placeholder(bg, icon, iSize);
         },
       );
@@ -354,6 +524,27 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
 
     // 兜底
     return _placeholder(bg, icon, iSize);
+  }
+
+  /// 高清图加载期间继续显示已缓存的原封面，避免闪成空白占位。
+  Widget _originalNetworkCover(
+    String uri,
+    int decodeWidth,
+    Color bg,
+    Color icon,
+    double iconSize,
+  ) {
+    return Image(
+      image: ResizeImage.resizeIfNeeded(
+        decodeWidth,
+        null,
+        CachedNetworkImageProvider(uri),
+      ),
+      width: widget.isFill ? double.infinity : null,
+      height: widget.isFill ? double.infinity : null,
+      fit: widget.fit,
+      errorBuilder: (_, _, _) => _placeholder(bg, icon, iconSize),
+    );
   }
 
   Widget _placeholder(Color bg, Color icon, double iconSize) {
@@ -373,9 +564,20 @@ class _PlayerArtworkImageState extends State<PlayerArtworkImage> {
 /// 用于播放器切歌前预加载下一首封面，减少切换白屏。
 /// 仅对 http(s):// 有效，本地封面无需预加载。
 void preloadPlayerArtwork(String? url) {
-  if (url == null || url.isEmpty) return;
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    preloadArtworkImage(CachedNetworkImageProvider(url));
+  // 相邻歌曲只预取接口下发的 400 档；等它真正成为当前歌曲并 ready 后，
+  // 播放页组件才按网络状况升级，避免预加载阶段与音频抢带宽。
+  // Windows 默认直取 1440，预加载也直接取 1440，避免缓存键不一致导致二次下载。
+  final highResolution = isWindowsDesktop && !artwork400OnlyEnabled.value;
+  final source = isWindowsDesktop
+      ? (playerArtworkLowResolutionUri(url) ?? url)
+      : url;
+  final displayUri = playerArtworkDisplayUri(
+    source,
+    highResolution: highResolution,
+  );
+  if (displayUri == null || displayUri.isEmpty) return;
+  if (displayUri.startsWith('http://') || displayUri.startsWith('https://')) {
+    preloadArtworkImage(CachedNetworkImageProvider(displayUri));
   }
 }
 
@@ -421,25 +623,138 @@ void preloadArtworkImage(ImageProvider<Object> provider) {
 ///
 /// 返回值是**一行可直接进日志的状态**。上一轮阴影预热静默执行，判「无效」时连它到底
 /// 跑没跑都没有证据（AGENTS 第 0 节第 1 条：判定必须以日志为准），这次把成败与原因都吐出来。
+/// 当前门控下，新建的 [PlayerArtworkImage]（`highResolution: true`）实际会请求
+/// 的封面档位。预热 / 就绪探测 / 占位预热全部走这一份判据，避免「预热 400、
+/// 渲染 1440」的缓存键错档（键 = URL + 解码档位，错一档就等于白预热）。
+///
+/// - Windows：不启用 400 开关就直取高清（不等音频 ready）；
+/// - Android 等：`highResolution && artworkHighResolutionAllowed && !400-only`。
+bool playerArtworkGateWantsHighResolution({bool highResolution = true}) {
+  if (isWindowsDesktop) return !artwork400OnlyEnabled.value;
+  return highResolution &&
+      artworkHighResolutionAllowed.value &&
+      !artwork400OnlyEnabled.value;
+}
+
+/// Windows 上入口 URL 可能已是 1440（解析器提前升级），内部仍以 400 为低档
+/// 基准；Android 等保持原样。与组件内 `_sourceUriFor` 同源。
+String playerArtworkSourceUriFor(String rawUri) =>
+    isWindowsDesktop ? (playerArtworkLowResolutionUri(rawUri) ?? rawUri) : rawUri;
+
+/// 当前门控下 [PlayerArtworkImage] 实际会请求的显示 URL（可能为 null/空）。
+String? playerArtworkGateDisplayUri(
+  String? artworkUri, {
+  bool highResolution = true,
+}) {
+  if (artworkUri == null) return null;
+  final source = playerArtworkSourceUriFor(artworkUri);
+  return playerArtworkDisplayUri(
+    source,
+    highResolution: playerArtworkGateWantsHighResolution(
+      highResolution: highResolution,
+    ),
+  );
+}
+
+/// 解码档位：逻辑宽度 × devicePixelRatio，再量化进固定档位。
+///
+/// 与 [PlayerArtworkImage] 的 LayoutBuilder 同式；dpr / 宽度异常时回退
+/// 1.0 / 200.0，宁可按 1 解，也不能按 0 解出空图。
+int playerArtworkDecodeTierFor(double logicalWidth, double devicePixelRatio) {
+  final dpr = devicePixelRatio.isFinite && devicePixelRatio > 0
+      ? devicePixelRatio
+      : 1.0;
+  final width = logicalWidth.isFinite && logicalWidth > 0
+      ? logicalWidth
+      : 200.0;
+  return _PlayerArtworkImageState._decodeTierFor(width * dpr);
+}
+
+/// 一次预热的目标：实际要请求的 URL + 量化后的解码档位。
+///
+/// 缓存键 = `URL@tier`。测试里用它钉住「预热键 == 组件渲染键」。
+class _CoverPrewarmTarget {
+  const _CoverPrewarmTarget(this.uri, this.tier);
+
+  final String uri;
+  final int tier;
+
+  String get key => '$uri@$tier';
+}
+
+/// 解析本次预热目标；不该预热时返回 null。
+///
+/// [lowResPlaceholder] 为 true 时只解析 Android 高清装载期间组件
+/// `_originalNetworkCover` 占位图那一份（原 400 URL + 同档位）：只有高清 URL
+/// 与 400 URL 不同（酷狗 400→1440）且未开 400-only 时才存在，Windows 上组件
+/// 不画 400 占位，直接返回 null。
+_CoverPrewarmTarget? _coverPrewarmTargetFor({
+  required String? artworkUri,
+  required double settledLogicalWidth,
+  required double devicePixelRatio,
+  bool lowResPlaceholder = false,
+}) {
+  final String? displayUri;
+  if (lowResPlaceholder) {
+    if (isWindowsDesktop) return null;
+    final raw = artworkUri;
+    if (raw == null) return null;
+    final low = playerArtworkDisplayUri(
+      playerArtworkSourceUriFor(raw),
+      highResolution: false,
+    );
+    final high = playerArtworkGateDisplayUri(artworkUri);
+    if (high == null || low == null || high == low) return null;
+    displayUri = low;
+  } else {
+    displayUri = playerArtworkGateDisplayUri(artworkUri);
+  }
+  if (displayUri == null || displayUri.isEmpty) return null;
+  final tier = playerArtworkDecodeTierFor(settledLogicalWidth, devicePixelRatio);
+  if (displayUri.startsWith('http://') || displayUri.startsWith('https://')) {
+    return _CoverPrewarmTarget(displayUri, tier);
+  }
+  if (!lowResPlaceholder && displayUri.startsWith('file://')) {
+    final file = File.fromUri(Uri.parse(displayUri));
+    if (!file.existsSync()) return null;
+    return _CoverPrewarmTarget(displayUri, tier);
+  }
+  return null;
+}
+
+/// 预热目标对应的 provider：复用 [ResizeImage.resizeIfNeeded] 与
+/// [CachedNetworkImageProvider] / [FileImage]，与组件渲染走同一批工厂，
+/// 保证键逐位相同。
+ImageProvider<Object> _providerForPrewarmTarget(_CoverPrewarmTarget target) {
+  final ImageProvider<Object> base = target.uri.startsWith('file://')
+      ? FileImage(File.fromUri(Uri.parse(target.uri)))
+      : CachedNetworkImageProvider(target.uri);
+  return ResizeImage.resizeIfNeeded(target.tier, null, base);
+}
+
 Future<String> prewarmPlayerArtworkTexture({
   required String? artworkUri,
   required double settledLogicalWidth,
   required double devicePixelRatio,
+  bool lowResPlaceholder = false,
 }) async {
   final uri = artworkUri;
   if (uri == null || uri.isEmpty) return 'skip:no-uri';
-  final provider = coverPrewarmProviderFor(
+  final target = _coverPrewarmTargetFor(
     artworkUri: uri,
     settledLogicalWidth: settledLogicalWidth,
     devicePixelRatio: devicePixelRatio,
+    lowResPlaceholder: lowResPlaceholder,
   );
-  if (provider == null) {
+  if (target == null) {
+    if (lowResPlaceholder) return 'skip:placeholder-not-needed';
     // 剩下的两种可能：源类型不支持（内嵌封面），或 file:// 指向的文件不存在。
     final supported = uri.startsWith('http://') ||
         uri.startsWith('https://') ||
         uri.startsWith('file://');
     return supported ? 'skip:file-missing' : 'skip:embedded-source';
   }
+  final provider = _providerForPrewarmTarget(target);
   ui.Image? image;
   try {
     image = await _resolveCoverImage(provider);
@@ -458,15 +773,17 @@ Future<String> prewarmPlayerArtworkTexture({
     picture.dispose();
     offscreen.dispose();
     // 源 `ui.Image` 属于图片缓存，**不 dispose**：飞行层随后要用的就是它。
-    return 'ok tier=${_coverPrewarmTier(uri, settledLogicalWidth, devicePixelRatio)}'
-        ' src=${image.width}x${image.height}';
+    return 'ok tier=${target.tier} src=${image.width}x${image.height}';
   } catch (e) {
     return 'fail:upload $e';
   }
 }
 
-/// 与飞行层同一缓存键的封面 provider；不该预热时返回 null（判据见
-/// [prewarmPlayerArtworkTexture] 的说明）。
+/// 与 [PlayerArtworkImage] 同一缓存键的封面 provider；不该预热时返回 null
+/// （判据见 [prewarmPlayerArtworkTexture] 的说明）。
+///
+/// 档位与组件同一套门控：[playerArtworkGateWantsHighResolution]——Android 音频
+/// ready 后组件会升级 1440，这里必须跟着升级，否则预热键与渲染键错档。
 ///
 /// 单独拆出来是为了能被测试直接钉住「键是不是同一个」——这是整条预热唯一的前提，
 /// 靠读日志反推要等一轮真机。
@@ -475,37 +792,31 @@ ImageProvider<Object>? coverPrewarmProviderFor({
   required String? artworkUri,
   required double settledLogicalWidth,
   required double devicePixelRatio,
+  bool lowResPlaceholder = false,
 }) {
-  final uri = artworkUri;
-  if (uri == null || uri.isEmpty) return null;
-  if (uri.startsWith('http://') || uri.startsWith('https://')) {
-    return ResizeImage.resizeIfNeeded(
-      _coverPrewarmTier(uri, settledLogicalWidth, devicePixelRatio),
-      null,
-      CachedNetworkImageProvider(uri),
-    );
-  }
-  if (uri.startsWith('file://')) {
-    final file = File.fromUri(Uri.parse(uri));
-    if (!file.existsSync()) return null;
-    return ResizeImage.resizeIfNeeded(
-      _coverPrewarmTier(uri, settledLogicalWidth, devicePixelRatio),
-      null,
-      FileImage(file),
-    );
-  }
-  return null;
+  final target = _coverPrewarmTargetFor(
+    artworkUri: artworkUri,
+    settledLogicalWidth: settledLogicalWidth,
+    devicePixelRatio: devicePixelRatio,
+    lowResPlaceholder: lowResPlaceholder,
+  );
+  return target == null ? null : _providerForPrewarmTarget(target);
 }
 
-/// 飞行层那一档的解码宽度：与 [PlayerArtworkImage] 的 LayoutBuilder 同式
-/// （逻辑宽 × devicePixelRatio，再量化进 [_decodeTierFor]）。
-int _coverPrewarmTier(String uri, double logicalWidth, double devicePixelRatio) {
-  final dpr = devicePixelRatio.isFinite && devicePixelRatio > 0
-      ? devicePixelRatio
-      : 1.0;
-  // dpr 异常（0 / NaN / 负）时宁可按 1 解，也不能按 0 解出空图。
-  final width = logicalWidth.isFinite && logicalWidth > 0 ? logicalWidth : 200.0;
-  return _PlayerArtworkImageState._decodeTierFor(width * dpr);
+/// 预热缓存键（`displayUri@tier`），供预热协调器去重 / 重试；不该预热时返回
+/// null。与 [coverPrewarmProviderFor] 同一套解析，键必然一致。
+String? coverPrewarmKeyFor({
+  required String? artworkUri,
+  required double settledLogicalWidth,
+  required double devicePixelRatio,
+  bool lowResPlaceholder = false,
+}) {
+  return _coverPrewarmTargetFor(
+    artworkUri: artworkUri,
+    settledLogicalWidth: settledLogicalWidth,
+    devicePixelRatio: devicePixelRatio,
+    lowResPlaceholder: lowResPlaceholder,
+  )?.key;
 }
 
 /// 把 provider 解析成 `ui.Image`（成功）或 null（失败）。

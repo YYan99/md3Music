@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../core/utils/artwork_url.dart';
 import 'local_artwork_image.dart';
 
 /// 智能封面图组件：根据 artworkUri 类型选择不同的加载策略。
@@ -76,6 +77,9 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
     if (uri != null && !uri.startsWith('http://') && !uri.startsWith('https://')) {
       return;
     }
+    // Windows 默认直取 1440：在线封面先用 1440 网络请求，不拿本地持久化的
+    // 旧 400 字节抢先显示；仅在在线加载失败时再走本地兜底。
+    if (uri != null && useDirectHighResolutionArtwork) return;
     final reader = SmartArtworkImage.localArtworkReader;
     if (reader == null) return;
     try {
@@ -103,11 +107,28 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
     // 会让 ImageCache 在长歌单下频繁淘汰（滚动回访重新解码）。cacheWidth
     // 参与 ImageCache key：同尺寸同 URL 共享同一份解码结果。
     final isFill = widget.size == double.infinity;
+    // 填充模式（size: infinity，如发现页 hero 大卡）此前 decodeWidth=null，
+    // 意味着**全尺寸解码**且 ImageCache key 不含尺寸 → 每张封面按原始尺寸
+    // （在线封面 400×400）联网下载 + 解码，从屏幕外滚入时尤其慢，且大位图
+    // 容易把 ImageCache 挤爆、回滚时重新解码。
+    // 这里按「实际渲染宽度」给解码宽度：用 MediaQuery 的屏幕短边做上界估算，
+    // 再 clamp 到 400 —— 解码在 Flutter 走**主线程同步 codec**，发现页 hero
+    // 大图是全 App 唯一在滚动时主线程解码的封面（其他页都是 52px 小图），
+    // 480→400 把单张解码成本与位图内存各降 ~30%，滚动揭示新卡时主线程
+    // 占用显著下降（「发现页上下滑动卡」的修复）；400 逻辑宽在 dpr≤3 的
+    // 手机上仍高于屏幕物理宽，观感无损。必须与 discover_page 预取的
+    // clamp 上界同口径（尺寸参与 ImageCache key，不一致就白预热）。
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    // Windows 默认直取 1440 源图，解码上界同步放宽，避免 1440 源被限回 400 糊掉。
+    final maxDecodeWidth =
+        useDirectHighResolutionArtwork ? kPlayerArtworkHighResolution : 400;
+    final maxFixedDecodeWidth =
+        useDirectHighResolutionArtwork ? kPlayerArtworkHighResolution : 480;
     final decodeWidth = isFill
-        ? null
-        : (widget.size * MediaQuery.devicePixelRatioOf(context))
+        ? (MediaQuery.sizeOf(context).shortestSide * dpr)
             .round()
-            .clamp(32, 480);
+            .clamp(64, maxDecodeWidth)
+        : (widget.size * dpr).round().clamp(32, maxFixedDecodeWidth);
 
     Widget child;
     if (uri == null) {
@@ -164,6 +185,10 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
       child = _placeholder(colorScheme);
     } else if (uri.startsWith('http://') ||
         uri.startsWith('https://')) {
+      // Windows 默认缩略图也直接请求 1440 档，不再走接口下发的 400。
+      final imageUri = useDirectHighResolutionArtwork
+          ? (playerArtworkDisplayUri(uri) ?? uri)
+          : uri;
       // http(s):// 在线封面用 Image.network
       // 如果已经从本地持久化兜底拿到了字节，直接用 Image.memory 显示
       if (_localArtworkBytes != null) {
@@ -176,7 +201,7 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
         );
       } else {
         child = Image.network(
-          uri,
+          imageUri,
           width: isFill ? double.infinity : widget.size,
           height: isFill ? double.infinity : widget.size,
           fit: BoxFit.cover,
@@ -250,8 +275,11 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
       }
     } else {
       // 兜底：当作普通 URL 处理
+      final imageUri = useDirectHighResolutionArtwork
+          ? (playerArtworkDisplayUri(uri) ?? uri)
+          : uri;
       child = Image.network(
-        uri,
+        imageUri,
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,
@@ -299,11 +327,14 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
   }
 
   Widget _placeholder(ColorScheme colorScheme) {
+    // 无封面占位跟随主题莫奈色：与 LocalArtworkImage 的占位同口径——
+    // 底色 primaryContainer、音符 primary，避免本地音乐列表一整列灰格子
+    // 在开莫奈取色后不跟主题（smart 路径为在线失败/云盘无封面的兜底）。
     return Container(
       width: widget.size,
       height: widget.size,
       decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest,
+        color: colorScheme.primaryContainer,
         borderRadius: BorderRadius.circular(widget.borderRadius),
       ),
       child: Icon(
@@ -312,7 +343,7 @@ class _SmartArtworkImageState extends State<SmartArtworkImage> {
         // 非有限字号会在 TextPainter 布局断言（`fontSize.isFinite`）。与上面
         // loadingBuilder 的 isFill 分支取同一档 40。
         size: widget.size.isFinite ? widget.size * 0.4 : 40,
-        color: colorScheme.onSurfaceVariant,
+        color: colorScheme.primary,
       ),
     );
   }

@@ -89,8 +89,36 @@ void main() {
   Widget host({
     required bool enabled,
     bool hideNavigation = false,
+    int selectedIndex = 0,
     ValueChanged<double>? onCollapse,
+    Widget? customBody,
+    bool tabbedBody = false,
   }) {
+    final Widget body = customBody ??
+        (tabbedBody
+            // 「我的收藏」等页面的结构：纵向列表装在 TabBarView（横分页器）
+            // 的某一页里。分页器本身是 Viewport，会把冒泡上来的通知 depth
+            // 抬成 1 —— 壳层监听按 depth 过滤就会让这类页面永远收不起底栏。
+            ? Column(
+                children: [
+                  Expanded(
+                    child: DefaultTabController(
+                      length: 2,
+                      child: TabBarView(
+                        children: <Widget>[
+                          onCollapse == null
+                              ? const SizedBox.shrink()
+                              : _Probe(onCollapse: onCollapse),
+                          const SizedBox.shrink(),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            : (onCollapse == null
+                  ? const SizedBox.expand(key: Key('body'))
+                  : _Probe(onCollapse: onCollapse)));
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<ThemeProvider>(create: (_) => ThemeProvider()),
@@ -118,13 +146,11 @@ void main() {
             ),
           ],
           drawerDestinations: const <NavigationDrawerDestination>[],
-          selectedIndex: 0,
+          selectedIndex: selectedIndex,
           onDestinationSelected: (int _) {},
           scrollCollapseEnabled: enabled,
           hideNavigation: hideNavigation,
-          body: onCollapse == null
-              ? const SizedBox.expand(key: Key('body'))
-              : _Probe(onCollapse: onCollapse),
+          body: body,
         ),
       ),
     );
@@ -288,6 +314,114 @@ void main() {
     expect(collapse, 0.0, reason: 'rail 布局无底部导航栏，滚动不参与');
   });
 
+  testWidgets('横屏**底部底栏**（窄横屏，非 rail）同样不参与滚动跟手',
+      (WidgetTester tester) async {
+    // 500×400：宽 < 600 → 走 compact 分支（底部 NavigationBar），但方向是横屏。
+    // 用户实测反馈（2026-11-27）：开关打开时横屏上滑也必须让底栏常驻 ——
+    // 滚动收起是「竖屏内容优先」的产物，横屏照做只会让底栏无故消失。
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(500, 400);
+    addTearDown(tester.view.reset);
+
+    double collapse = -1;
+    await tester.pumpWidget(
+      host(enabled: true, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+    expect(collapse, 0.0);
+    expect(find.byType(NavigationBar), findsOneWidget, reason: '横屏窄屏仍是底部底栏');
+
+    await tester.drag(find.byKey(const Key('list')), const Offset(0, -300));
+    await tester.pumpAndSettle();
+    expect(collapse, 0.0, reason: '横屏下滚动不得推动底栏（开关只管竖屏）');
+    expect(find.byType(NavigationBar), findsOneWidget, reason: '底栏必须始终在场');
+  });
+
+  testWidgets('横屏转竖屏：滚动跟手随即恢复', (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(500, 400);
+    addTearDown(tester.view.reset);
+
+    double collapse = -1;
+    await tester.pumpWidget(
+      host(enabled: true, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+    await tester.drag(find.byKey(const Key('list')), const Offset(0, -300));
+    await tester.pumpAndSettle();
+    expect(collapse, 0.0, reason: '横屏不参与');
+
+    // 转竖屏（宽 < 高）：跟手重新生效。
+    tester.view.physicalSize = const Size(400, 800);
+    await tester.pumpAndSettle();
+    collapse = 0.0;
+    await tester.drag(find.byKey(const Key('list')), const Offset(0, -32));
+    await tester.pumpAndSettle();
+    expect(collapse, greaterThan(0.0), reason: '竖屏下滚动必须重新推动底栏');
+  });
+
+  testWidgets('底栏缓存不吞更新：切 tab 后选中态与高度档位照常生效',
+      (WidgetTester tester) async {
+    setPhoneViewport(tester);
+    double collapse = -1;
+    await tester.pumpWidget(
+      host(enabled: true, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      0,
+    );
+
+    // 切到第 2 个 tab：缓存键里的 selectedIndex 变了，必须重建出新的底栏。
+    await tester.pumpWidget(
+      host(enabled: true, selectedIndex: 1, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      1,
+      reason: '缓存必须按 selectedIndex 失效，否则切 tab 后底栏停在旧选中态',
+    );
+  });
+
+  testWidgets('滚动跟手期间底栏 widget 实例跨帧复用（缓存生效）',
+      (WidgetTester tester) async {
+    setPhoneViewport(tester);
+    double collapse = -1;
+    await tester.pumpWidget(
+      host(enabled: true, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+
+    final TestGesture g = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('list'))),
+    );
+    int? firstHash;
+    int changes = 0;
+    for (int i = 0; i < 6; i++) {
+      await g.moveBy(const Offset(0, -8));
+      await tester.pump();
+      final int h = identityHashCode(
+        tester.widget<NavigationBar>(find.byType(NavigationBar)),
+      );
+      if (firstHash == null) {
+        firstHash = h;
+      } else if (h != firstHash) {
+        changes++;
+      }
+    }
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(
+      changes,
+      0,
+      reason: '跟手期间底栏必须复用同一 widget 实例（否则每帧重建底栏子树，'
+          '实测 8.6ms/帧）',
+    );
+    expect(collapse, greaterThan(0.0));
+  });
+
   testWidgets('收起中进二级页再返回：滚动那一位不复活（合并进度不残留）',
       (WidgetTester tester) async {
     setPhoneViewport(tester);
@@ -328,6 +462,84 @@ void main() {
       0.0,
       reason: '回到一级页时滚动那一位必须已复位，否则合并取大让底栏留在收起态',
     );
+    expect(find.byType(NavigationBar), findsOneWidget);
+  });
+
+  testWidgets('TabBarView 页面内列表上滑按位移跟手收起（收藏页结构）',
+      (WidgetTester tester) async {
+    setPhoneViewport(tester);
+    double collapse = -1;
+    await tester.pumpWidget(
+      host(enabled: true, tabbedBody: true, onCollapse: (double v) => collapse = v),
+    );
+    await tester.pumpAndSettle();
+    expect(collapse, 0.0);
+
+    // 与裸 ListView 同口径（槽位高 64）：四步上滑共 64dp 应得 1.0。
+    // 修复前 TabBarView 的分页视口会把通知 depth 抬成 1 被壳层拦下，进度恒 0。
+    // 分页器的拖拽竞技场逐帧解析，通知比手势晚一帧到 —— 步进后先统一收尾，
+    // 不逐步断言（避免把帧延迟误判成换算偏差）。
+    final TestGesture gesture = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('list'))),
+    );
+    for (int i = 0; i < 4; i++) {
+      await gesture.moveBy(const Offset(0, -16));
+      await tester.pump();
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(
+      collapse,
+      closeTo(1.0, 0.03),
+      reason: 'TabBarView 内列表的纵向滚动量必须同样换算成收起进度（1:1）',
+    );
+    expect(
+      find.byType(NavigationBar),
+      findsNothing,
+      reason: '进度到 1 后槽位移除',
+    );
+  });
+
+  testWidgets('嵌套横向轮播滚动不推动底栏（原过滤意图保留）',
+      (WidgetTester tester) async {
+    setPhoneViewport(tester);
+    double collapse = -1;
+    // 列表里嵌一条横向轮播：拖它（通知轴为横向）不应推动底栏。
+    await tester.pumpWidget(
+      host(
+        enabled: true,
+        // 列表里嵌一条横向轮播：拖它（通知轴为横向）不应推动底栏。
+        customBody: Column(
+          children: [
+            SizedBox(
+              height: 200,
+              child: SingleChildScrollView(
+                key: const Key('carousel'),
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < 12; i++)
+                      SizedBox(
+                        width: 160,
+                        child: Center(child: Text('car $i')),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            Expanded(
+              child: _Probe(onCollapse: (double v) => collapse = v),
+            ),
+          ],
+        ),
+        onCollapse: (double v) => collapse = v,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.drag(find.byKey(const Key('carousel')), const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(collapse, 0.0, reason: '横向轴的滚动通知被拦下，底栏不得动');
     expect(find.byType(NavigationBar), findsOneWidget);
   });
 }

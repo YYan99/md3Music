@@ -6,6 +6,7 @@ import 'package:just_audio/just_audio.dart' as just_audio;
 class ControlledAudioService {
   final _player = _ControlledAudioPlayer();
   final _positionState = StreamController<Duration>.broadcast();
+  final _durationState = StreamController<Duration?>.broadcast();
   final _playerState = StreamController<just_audio.PlayerState>.broadcast();
   final _playingState = StreamController<bool>.broadcast();
   final _speedState = StreamController<double>.broadcast();
@@ -29,7 +30,7 @@ class ControlledAudioService {
   bool get hasPlayerStateListener => _playerState.hasListener;
 
   Stream<Duration> get positionStream => _positionState.stream;
-  Stream<Duration?> get durationStream => const Stream.empty();
+  Stream<Duration?> get durationStream => _durationState.stream;
   Stream<bool> get playingStream => _playingState.stream;
   Stream<just_audio.PlayerState> get playerStateStream => _playerState.stream;
   Stream<just_audio.SequenceState?> get sequenceStateStream =>
@@ -44,12 +45,106 @@ class ControlledAudioService {
   /// 恢复播放淡入时读取的原始音量倍数（生产实现按音量均衡返回），替身固定 1.0。
   double get originalVolumeScale => 1.0;
 
+  /// 焦点中断 duck 因子（测试可主动设为 0.5 模拟 duck 中恢复）。
+  double focusDuckFactor = 1.0;
+
+  /// 当前活动播放器应输出的有效音量；测试可注入音量均衡衰减模拟响歌压低。
+  ///
+  /// 为 null 时按 `userVolume × originalVolumeScale × focusDuckFactor` 计算，
+  /// 与无音量均衡时的行为一致。
+  double? activePlaybackVolumeTargetOverride;
+  double userVolume = 1.0;
+  double get activePlaybackVolumeTarget =>
+      activePlaybackVolumeTargetOverride ??
+      userVolume * originalVolumeScale * focusDuckFactor;
+
+  /// 记录 Provider 在恢复淡入前是否调用了状态清理。
+  int prepareUserResumeFadeCalls = 0;
+
+  /// 与 AudioService 对齐：恢复淡入窗口的音量保护开关（测试记录调用值）。
+  bool userResumeFadeVolumeGuard = false;
+  int _resumeFadeGuardToken = 0;
+  int _nextResumeFadeGuardToken = 0;
+
+  int beginUserResumeFadeVolumeGuard() {
+    final token = ++_nextResumeFadeGuardToken;
+    _resumeFadeGuardToken = token;
+    userResumeFadeVolumeGuard = true;
+    return token;
+  }
+
+  void endUserResumeFadeVolumeGuard(int token) {
+    if (_resumeFadeGuardToken != token) return;
+    _resumeFadeGuardToken = 0;
+    userResumeFadeVolumeGuard = false;
+  }
+
+  /// 与 AudioService 对齐：清掉 duck 标记（不写音量），使随后的目标读取为 1.0。
+  void prepareUserResumeFade() {
+    prepareUserResumeFadeCalls++;
+    focusDuckFactor = 1.0;
+  }
+
+  /// 与 AudioService 对齐：可开关「原生淡入斜坡」能力，模拟 Android 单次下发。
+  bool supportsNativeResumeVolumeRamp = false;
+  int nativeResumeRampStarts = 0;
+  int nativeResumeRampCancels = 0;
+  double? nativeResumeRampFrom;
+  double? nativeResumeRampTo;
+  int? nativeResumeRampSteps;
+  int? nativeResumeRampDurationMs;
+
+  /// 原生斜坡接管期间 Provider 只同步本地可读音量，不应写入 volumeWrites。
+  final List<double> nativeResumeRampLocalSteps = [];
+
+  Future<bool> startNativeResumeVolumeRamp({
+    required double fromVolume,
+    required double toVolume,
+    required int steps,
+    required int durationMs,
+  }) async {
+    if (!supportsNativeResumeVolumeRamp) return false;
+    nativeResumeRampStarts++;
+    nativeResumeRampFrom = fromVolume;
+    nativeResumeRampTo = toVolume;
+    nativeResumeRampSteps = steps;
+    nativeResumeRampDurationMs = durationMs;
+    _player.volume = fromVolume;
+    _player.platformEvents.add('setVolumeRamp:$fromVolume->$toVolume');
+    _player.nativeRampActive = true;
+    _player.nativeVolume = fromVolume;
+    return true;
+  }
+
+  void setResumeFadeVolumeLocal(double volume) {
+    _player.volume = volume;
+    nativeResumeRampLocalSteps.add(volume);
+  }
+
+  void cancelNativeResumeVolumeRamp() {
+    nativeResumeRampCancels++;
+    _player.platformEvents.add('cancelVolumeRamp');
+    _player.nativeRampActive = false;
+  }
+
+  /// 测试用：模拟真实 just_audio setVolume 的平台写入延后到微任务。
+  set deferVolumePlatformWrites(bool value) =>
+      _player.deferVolumePlatformWrites = value;
+  List<String> get platformEvents => _player.platformEvents;
+  bool get nativeRampCancelledByLateSetVolume =>
+      _player.nativeRampCancelledByLateSetVolume;
+  double get nativeVolume => _player.nativeVolume;
+
   Future<void> init() async {}
   Future<void> setLoopMode(just_audio.LoopMode _) async {}
   Future<void> setShuffleModeEnabled(bool _) async {}
   Future<void> setIgnoreAudioFocus(bool _) async {}
   void setInterruptionMode(Object _) {}
-  Future<void> setVolume(double _) async {}
+  double? lastSetVolume;
+  Future<void> setVolume(double v) async {
+    userVolume = v.clamp(0.0, 1.0);
+    lastSetVolume = userVolume;
+  }
   Future<void> pause() async {
     pauseCommandCount++;
     if (!(pauseStarted?.isCompleted ?? true)) pauseStarted!.complete();
@@ -73,7 +168,7 @@ class ControlledAudioService {
   Future<void> resetAutomixRate(double _) async {}
 
   /// AutoMix 实测响度补给（真实实现会改音量均衡增益）；替身只吞掉调用。
-  Future<void> applyMeasuredLoudness(double? _) async {}
+  Future<void> applyMeasuredLoudness(double? _, {double? peakDb}) async {}
 
   Future<void> playCommand({
     void Function(Object error, StackTrace stackTrace)? onError,
@@ -81,6 +176,7 @@ class ControlledAudioService {
     playCommandCount++;
     playing = true;
     _player.playing = true;
+    _player.platformEvents.add('play');
   }
 
   Future<void> setPlaylist(
@@ -137,6 +233,10 @@ class ControlledAudioService {
 
   void emitPosition(Duration position) => _positionState.add(position);
 
+  /// 时长上报（durationStream）：位置兜底判定 `_position >= _duration`
+  /// 需要替身给出非零时长，真实 ExoPlayer 在时长就绪后会推一次。
+  void emitDuration(Duration duration) => _durationState.add(duration);
+
   void setDiagnosticSnapshot({
     required Duration position,
     required Duration bufferedPosition,
@@ -180,6 +280,7 @@ class ControlledAudioService {
 
   Future<void> dispose() async {
     await _positionState.close();
+    await _durationState.close();
     await _playingState.close();
     await _speedState.close();
     await _crossfadingState.close();
@@ -221,11 +322,40 @@ class _ControlledAudioPlayer {
   Duration bufferedPosition = Duration.zero;
   double speed = 1.0;
   double volume = 1;
+  /// 按写入顺序记录每次 setVolume 的值（暂停淡出/恢复淡入轨迹断言用）。
+  final List<double> volumeWrites = [];
   Completer<void>? volumeChanged;
-  void setVolume(double value) {
+
+  /// 平台侧事件时序（模拟 MethodChannel 到达原生播放器的顺序）。
+  final List<String> platformEvents = [];
+
+  /// 为 true 时模拟真实 just_audio：setVolume 的平台写入延后到微任务才落地。
+  bool deferVolumePlatformWrites = false;
+
+  /// 原生斜坡是否仍在运行；若斜坡启动后又收到 setVolume，则被取消。
+  bool nativeRampActive = false;
+  bool nativeRampCancelledByLateSetVolume = false;
+  double nativeVolume = 1;
+
+  Future<void> setVolume(double value) {
     volume = value;
+    volumeWrites.add(value);
     final changed = volumeChanged;
     if (changed != null && !changed.isCompleted) changed.complete();
+    if (deferVolumePlatformWrites) {
+      return Future<void>.microtask(() => _applyPlatformVolume(value));
+    }
+    _applyPlatformVolume(value);
+    return Future<void>.value();
+  }
+
+  void _applyPlatformVolume(double value) {
+    nativeVolume = value;
+    platformEvents.add('setVolume:$value');
+    if (nativeRampActive) {
+      nativeRampActive = false;
+      nativeRampCancelledByLateSetVolume = true;
+    }
   }
 
   void emitError(just_audio.PlayerException error) => _errors.add(error);

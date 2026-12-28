@@ -1,17 +1,15 @@
 # MD3Music
 
 <div align="center">
-
-<img src="assets/images/app_icon.png" width="128" alt="MD3Music 应用图标" />
+<img src="assets/images/app_icon.webp" width="128" alt="MD3Music 应用图标" />
 
 <p><strong>A modern Material 3 music player built with Flutter &amp; Rust.</strong><br />
-支持 Android、Windows 与 Android TV 的 Material 3 / Apple Music 风格音乐播放器。</p>
+支持 Android、Windows 与 Android TV，提供 Material 3 / Apple Music 风格的播放体验。</p>
 
-[![Flutter](https://img.shields.io/badge/Flutter-3.47.0+-02569B?logo=flutter)](https://flutter.dev)
-[![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20TV-green)](https://github.com/zzyoxml/md3Music/releases)
-[![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
+[![Flutter](https://img.shields.io/badge/Flutter-3.47.0+-02569B?logo=flutter)](https://flutter.dev) [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20TV-green)](https://github.com/zzyoxml/md3Music/releases) [![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
 
 <p>
+  <a href="https://md3music.ccwu.cc">官网</a> ·
   <a href="https://github.com/zzyoxml/md3Music/releases">下载最新版</a> ·
   <a href="#-功能特性">功能特性</a> ·
   <a href="#-快速开始">构建指南</a> ·
@@ -31,11 +29,13 @@ MD3Music 是一款基于酷狗音乐 API 的 Flutter 音乐播放器，内置嵌
 
 > **版本说明**：V5 之前的所有版本与分支均已废弃并彻底删除，请勿使用过时版本。最新版请前往 [GitHub Releases](https://github.com/zzyoxml/md3Music/releases)。
 >
-> 公开仓库代码由脚本从上游仓库全量同步（覆盖式）；直接提交到公开仓的改动可能被下次同步覆盖。
+> 公开仓库代码由私有开发仓按白名单导出并覆盖同步；直接提交到公开仓的改动可能被下次同步覆盖。
 >
 > **投屏功能声明**：投屏采用行业标准的通用传输协议（DLNA/AirPlay），仅用于在个人家庭网络内将音乐流转至用户本人合法拥有的播放设备，不涉及对音乐文件的再存储、分发或向公众传播。
 >
-> 请勿用于公共场所播放或多人同步观看场景，否则由此引发的一切法律责任由使用者自行承担。
+> **关于下载与分享**：本项目软件不提供任何方式的歌曲下载 ，不提供歌曲外链分享 ，app运行在内嵌服务器，非云服务我们项目不保存任何用户数据 ，所有数据均只存在用户自己设备上，我们不收集来自用户的任何数据，项目仅供学习。 
+>
+> 请勿用于公共场所播放或多人同步观看场景，以及随意魔改收费，否则由此引发的一切法律责任由使用者/修改者 自行承担。
 
 ***
 ## 🏆 Trendshift Achievements
@@ -69,10 +69,11 @@ MD3Music 是一款基于酷狗音乐 API 的 Flutter 音乐播放器，内置嵌
 - **视觉效果** — 动态封面、3D 景深封面（全功能版）、流动背景，歌曲/MV 弹幕支持透明度、速度与颜色设置
 - **歌词显示** — Apple Music 风格逐字歌词（KRC/LRC），支持翻译/罗马音、辉光、模糊、动态取色，以及桌面/锁屏/蓝牙歌词与 lyricinfo lyricon词幕 SuperLyric flyme歌词 推送协议
 - **用户中心** — VIP 三签到、多账号管理、听歌等级/排行/识曲、收藏与播放历史、桌面小组件
-- **个性化** — MD3E/AM 双风格、主题色与动态取色、深色模式、自定义壁纸与字体；全局文字及两种播放页歌词颜色独立设置，支持双栏开关（左右各 50%）、悬浮迷你播放器与主页 Tab 管理
-- **设置管理** — 设置项搜索、一键还原默认设置并保留登录状态
-- **Windows 桌面** — 便携版、系统托盘、SMTC 系统媒体控制、桌面歌词、全屏/沉浸式播放页，以及版本检查、镜像下载与便携版更新
-- **车机模式** — 自适应播放面板、左右停靠与底部 dock 避让
+- **个性化** — MD3E/AM 双风格、配色算法与主题色/动态取色、深色模式、自定义壁纸与字体；Android 提供四套桌面图标（含 Android 13+ 主题图标单色层），全局文字及两种播放页歌词颜色可独立设置
+- **界面布局** — 液态玻璃 UI（Beta）及标准/极致/自定义外观，支持双栏开关、悬浮迷你播放器、主页 Tab 管理与侧边栏宽度调节；手机横屏使用紧凑导航栏，宽度可按平台在默认值附近调整
+- **设置管理** — 设置项搜索、Android 分组震动反馈、Flyme 状态栏歌词字号调节、一键还原默认设置并保留登录状态
+- **Windows 桌面** — 便携版、系统托盘、SMTC 系统媒体控制、桌面歌词、单实例启动、全屏/沉浸式播放页，以及版本检查与便携版更新；提供增量构建的极速便携包入口
+- **车机模式** — 自适应播放面板、左右停靠与底部 dock 避让；支持小米 CarWith / Jovi InCar 歌词显示及跟随车机深浅色
 - **电视端** — 遥控器焦点导航、播放/歌词/评论交互及播放队列操作
 - **AI 代理** — 内置 [MCP 接入](MCP_GUIDE.md)，支持搜索、播放控制与歌词查询，提供只读模式及写操作确认；默认关闭，支持 HTTP / stdio 桥接
 
@@ -103,22 +104,25 @@ MD3Music 是一款基于酷狗音乐 API 的 Flutter 音乐播放器，内置嵌
 - **嵌入式 Rust 服务器** — App 启动时通过 `libkugou_server.so`（JNI/MethodChannel）启动本地 tiny\_http 服务器（`127.0.0.1`），所有酷狗 API 请求在本地处理
 - **高性能低资源** — Rust 实现取代旧 Node.js 方案，内存占用更低，启动更快
 - **无需外部服务器** — 用户无需自行搭建 API 服务器
-- **多架构支持** — 支持 armeabi-v7a（32 位）、arm64-v8a（64 位）、x86、x86\_64（模拟器）
+- **多架构支持** — 当前本地打包覆盖 armeabi-v7a、arm64-v8a 与 x86\_64；正式发布提供标准版 arm64-v8a（Impeller）与 armeabi-v7a（Skia）、TV 版 armeabi-v7a（32 位 Skia），x86 仅保留历史原生库，不在常规发布范围内
 - **本地投屏支持** — 内置局域网 HTTP 服务器（支持 Range 请求），本地音乐也能投屏到 DLNA 设备
 
 ***
 
 ## 🔄 CI/CD
 
-项目配置了 GitHub Actions，推送 `v*` 标签会自动构建并创建 GitHub Release。当前发布包共 **5 个文件：4 个 APK + 1 个 Windows 便携版 ZIP**：
+项目配置了 GitHub Actions，推送 `v*` 标签会自动构建并创建 GitHub Release。当前正式发布包含 **4 个 APK、1 个 Windows 便携版 ZIP**，另附仅供开发者还原崩溃堆栈的 symbols 符号包：
 
-- `MD3Music-<版本>-standard-arm64-v8a.apk`：Android 标准版（64 位）
-- `MD3Music-<版本>-apple-music-arm64-v8a.apk`：Vivo 原子随身听兼容版（64 位）
-- `MD3Music-<版本>-tv-arm64-v8a.apk`：Android TV（64 位）
-- `MD3Music-<版本>-tv-armeabi-v7a.apk`：Android TV（32 位）
-- `md3music-windows-<版本>.zip`：Windows 便携版
+- `MD3Music-<版本>-standard-arm64-v8a.apk`：标准版 · Impeller（推荐）
+- `MD3Music-<版本>-armeabi-v7a.apk`：标准版 · Skia（老设备）
+- `MD3Music-<版本>-apple-music-arm64-v8a.apk`：随身听兼容版 · Vivo 原子随身听 · Impeller（包名 `com.apple.android.music`，不含 3D 封面）
+- `MD3Music-<版本>-tv-armeabi-v7a.apk`：TV 版 · Android TV 32 位 · Skia（适用于老旧电视盒子）
+- `md3music-windows-<版本>.zip`：Windows 便携版 · 解压后运行 `md3music.exe`，自带 VC++ 运行库
+- `MD3Music-<版本>-symbols.zip`：对应 APK 的 Flutter 混淆符号表，普通用户无需下载
 
-例如 v6.0.5 的以上 5 个产物可在[最新 Release](https://github.com/zzyoxml/md3Music/releases/latest)下载。注意：一键入口 `scripts/md3.ps1` 不在公开树；公开树仅保留 `scripts/tasks/android.ps1`、`scripts/tasks/windows.ps1` 和 `scripts/tools/mcp_stdio_bridge.py`。
+截至本次更新，[最新 Release](https://github.com/zzyoxml/md3Music/releases/latest) 为 **v6.4.1**，可下载上述安装包；后续版本以 Release 页面为准。各版本详细变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+注意：私有开发仓的一键入口 `scripts/md3.ps1` 不随公开树导出；公开树保留 `scripts/tasks/android.ps1`、`scripts/tasks/windows.ps1` 和 `scripts/tools/mcp_stdio_bridge.py`。
 
 ***
 
@@ -136,9 +140,10 @@ MD3Music 是一款基于酷狗音乐 API 的 Flutter 音乐播放器，内置嵌
 
 <p align="center">
   <img src="img/phone/other/Screenshot_2026-08-31-23-47-10-817_com.md3music.md3music-edit.png" width="220" alt="手机更多界面 1" />
-  <img src="img/phone/other/Screenshot_2026-08-31-23-45-31-324_com.md3music.md3music-edit.png" width="220" alt="手机更多界面 2" />
-  <img src="img/phone/other/Screenshot_2026-08-31-23-45-14-931_com.md3music.md3music-edit.png" width="220" alt="手机更多界面 3" />
+  <img src="img/phone/other/Screenshot_2026-08-31-23-45-14-931_com.md3music.md3music-edit.png" width="220" alt="手机更多界面 2" />
+  <img src="img/phone/other/Screenshot_2026-08-31-23-45-31-324_com.md3music.md3music-edit.png" width="220" alt="手机更多界面 3" />
 </p>
+
 
 <p align="center">
   <img src="img/phone/other/Screenshot_2026-08-31-23-44-24-306_com.md3music.md3music.jpg" width="600" alt="手机更多界面 4" />
@@ -169,13 +174,14 @@ MD3Music 是一款基于酷狗音乐 API 的 Flutter 音乐播放器，内置嵌
 
 ### 前置要求
 
-- **Flutter SDK** 3.47.0 或更高版本
-- **Dart SDK** 3.12.0 或更高版本
-- **Rust** 1.70+（用于构建嵌入式 API 服务器，若使用已提交的 `.so` 可跳过）
+- **Flutter SDK** 3.47.0 或更高版本（仓库当前环境为 3.50.1）
+- **Dart SDK** 3.12.0 或更高版本（仓库当前环境为 3.14.0）
+- **Rust** stable（用于构建嵌入式 API 服务器，若使用已提交的 `.so` 可跳过；Windows 桌面构建要求 cargo ≥ 1.85）
 - **Android Studio** / VS Code
-- **Android NDK** 28（用于 Rust 交叉编译）
+- **Android NDK** 28.2.13676358（用于 Rust 交叉编译）
+- **JDK 17**（Android Gradle 构建使用）
 
-已验证构建环境：Flutter 3.47.5、Dart 3.12.x、Android NDK 28。
+已验证构建环境：Flutter 3.50.1、Dart 3.14.0、Android NDK 28.2.13676358。Android `compileSdk = 36`、`targetSdk = 35`。
 
 ### 1. 克隆项目
 
@@ -218,11 +224,11 @@ flutter run
 powershell -ExecutionPolicy Bypass -File .\scripts\tasks\android.ps1
 ```
 
-该脚本默认构建标准版（内部 flavor `lite`，arm64-v8a、armeabi-v7a、x86_64）及随身听兼容版（arm64-v8a），共 4 个本地 APK，输出到 `build\app\outputs\flutter-apk\`；默认不构建 3D 封面和端侧分离版本。
+该脚本默认构建标准版（arm64-v8a、armeabi-v7a、x86_64）及随身听兼容版（arm64-v8a），共 4 个本地 APK，输出到 `build\app\outputs\flutter-apk\`；默认不构建 3D 封面和端侧分离版本。
 
-正式发布 CI 固定提供 4 个 Android APK（标准版、随身听兼容版、TV 版 64/32 位）和 1 个 Windows ZIP，共 5 个下载文件，文件名保持本页「下载」列表中的格式。请前往 [GitHub Releases](https://github.com/zzyoxml/md3Music/releases/latest) 获取正式发布版本。
+正式发布 CI 固定提供 4 个 Android APK（标准版 64 位 Impeller、标准版 32 位 Skia、随身听兼容版 64 位、TV 版 32 位 Skia）和 1 个 Windows ZIP，共 5 个下载文件，文件名保持本页「下载」列表中的格式。请前往 [GitHub Releases](https://github.com/zzyoxml/md3Music/releases/latest) 获取正式发布版本。
 
-> 标准版使用内部 flavor `lite`，发布文件名仍为 `MD3Music-<版本>-standard-arm64-v8a.apk`。全功能 flavor `full` 仅保留手动构建能力，不进入 CI 默认构建和正式发布产物。
+> 标准版发布文件名分别为 `MD3Music-<版本>-standard-arm64-v8a.apk` 与 `MD3Music-<版本>-armeabi-v7a.apk`。全功能版仅保留手动构建能力，不进入 CI 默认构建和正式发布产物。
 
 > 公开仓库仅包含 `scripts/tasks/android.ps1`、`scripts/tasks/windows.ps1`、`scripts/tools/mcp_stdio_bridge.py` 三个脚本文件；构建 Windows 便携版请使用 `scripts/tasks/windows.ps1`，而不是上游仓库的 `scripts/md3.ps1`。
 
@@ -275,7 +281,7 @@ md3Music/
 │   │   ├── src/
 │   │   │   ├── lib.rs          # FFI/JNI 导出符号
 │   │   │   ├── server.rs       # HTTP 服务器：路由分发、CORS、缓存
-│   │   │   ├── modules/        # 160+ 个 API 模块
+│   │   │   ├── modules/        # 50 个模块文件，注册 200+ 条 API 路由
 │   │   │   ├── crypto.rs       # MD5/SHA1/AES/RSA 加密
 │   │   │   ├── request.rs      # 上游转发（ureq）
 │   │   │   └── device.rs       # 设备信息持久化
@@ -362,7 +368,7 @@ md3Music/
 
 ### 添加新 API 模块
 
-在 `kugou_api_server/rust/src/modules/` 下新建 `.rs` 文件，实现对应的 API 端点处理函数，然后在 `server.rs` 中注册路由即可。
+在 `kugou_api_server/rust/src/modules/` 下新建 `.rs` 文件，实现对应的 API 端点处理函数，然后在 `modules/mod.rs` 的 `register()` 中注册路由。改动前请先核对上游接口文档、`MakcRe/KuGouMusicApi` 对应模块与当前 Rust 实现。
 
 ### 调试 API 服务器
 
@@ -381,9 +387,13 @@ cargo test          # 本地测试
 
 A: 有。可以直接从 [GitHub Releases](https://github.com/zzyoxml/md3Music/releases/latest) 下载 Windows 便携版 ZIP；也可以从公开源码自行构建。前置要求：
 
-- Windows 10/11 x64 + Flutter（stable）+ Rust（stable，cargo ≥ 1.85）
+- **运行：Windows 10 1703（build 15063）或更高版本，x64**。更老的系统（如 Win10 1607 / LTSB 2016）缺少应用依赖的系统 API（`api-ms-win-core-console-l1-2-0.dll` 等），会提示「无法启动此程序，因为计算机中丢失 …」；便携版根目录启动器会提前拦截并给出明确提示。
+- 构建：Windows 10/11 x64 + Flutter（stable）+ Rust（stable，cargo ≥ 1.85）
 - Visual Studio Build Tools 2022：勾选「使用 C++ 的桌面开发」工作负载，并额外勾选 C++ ATL 组件（`flutter_secure_storage_windows` 需要 `atlstr.h`）
 - 构建期间可访问 NuGet（`permission_handler_windows` 需要下载相关构建依赖）
+
+> 便携版启动器会自动为 `App\md3Music.exe` 开启崩溃转储（WER LocalDumps，当前用户级，无需管理员权限），
+> 转储落在 `%LOCALAPPDATA%\MD3Music\crash-dumps`。若程序崩溃，请把该目录下的 `.dmp` 附到 issue 里。
 
 公开仓库不含 `scripts/md3.ps1`，请从仓库根目录直接运行独立脚本：
 
@@ -392,6 +402,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\tasks\windows.ps1
 ```
 
 脚本会构建 Rust 桌面版 `kugou_server.dll`、Flutter Windows 应用并打包 VC++ 运行库，产物为 `build\windows\md3music-windows-<版本>.zip`。解压后运行 `md3music.exe` 即可。Android 专属功能（如 USB 独占输出、主屏小组件）在 Windows 上不可用，属预期。默认产物不含 3D 封面（`kDepthCoverAvailable` 为 false）；需要时加 `-With3D`，脚本会按固定版本下载 ONNX Runtime 运行时并把深度模型一起打进包里。
+
+私有开发仓还提供 `scripts/md3.ps1 windows-fast`（等价于 `scripts/tasks/windows_fast.ps1`）：复用 Flutter/CMake 增量缓存、按需构建 Rust，输出到 `build\windows-fast`，用于本地快速验证，不替代正式发布包。
+
+**Q: 下一曲频繁切歌提示只能看MV，或者播放只有1min内有声音**
+A: 登录过期或者没有签到成功会员
 
 **Q: 应用启动后无法搜索或播放音乐？**
 
@@ -413,11 +428,6 @@ A: Rust 的 TLS 依赖（`ring` crate）需要交叉编译为 Android 平台的 
 
 A: 该开关仅在魅族 Flyme 机型上出现（由设备能力探测决定），其他品牌不显示。
 
-**Q: 切歌提示只能看MV**
-A: 登录过期或者没有登录
-
-<a id="sponsor"></a>
-
 ## 🤝 致谢
 
 - [EchoMusic](https://github.com/hoowhoami/EchoMusic) — UI 设计和架构参考
@@ -431,6 +441,7 @@ A: 登录过期或者没有登录
 - [AM-Lyrics-for-Flyme](https://github.com/liz963/AM-Lyrics-for-Flyme) / [FlymeLyricBridge](https://github.com/linjunyou04/FlymeLyricBridge) — 魅族 Flyme 状态栏歌词的独立实现，用于机制交叉验证
 - [m3e\_core](https://github.com/Mudit200408/m3e_core) — MD3E UI核心库
 - [m3\_expressive](https://github.com/fabric-apps/m3_expressive) — MD3E 补充组件（M3UndoPill 撤销条、容器变换转场）
+- [prism\_ui](https://github.com/chen08209/prism_ui) — iOS 风格液态玻璃 UI 组件库（液态玻璃效果、导航 Dock、锚定弹层菜单等组件）
 - [MaterialKolor](https://github.com/jordond/MaterialKolor) — 莫奈取色 / Material Design 3 动态配色
 - [tiny\_http](https://github.com/tiny-http/tiny-http) — Rust HTTP 服务器
 - [ureq](https://github.com/algesten/ureq) — Rust HTTP 客户端
@@ -440,6 +451,15 @@ A: 登录过期或者没有登录
 - [ShengChao](https://github.com/wwd0103/ShengChao) — 3D景深封面实现参考
 - [MI-GAN](https://github.com/Picsart-AI-Research/MI-GAN) — 3D景深封面补全模型
 - [myune\_music\_android](https://github.com/baishu136/myune_music_android) — AM歌词字内渐变效果和流动背景参考
+- [Pear-Wall](https://github.com/Nevodev/Pear-Wall) — 「梨形网格」动态流光背景（旋转封面网格捏合形变与调色，Apache-2.0，参考移植自 v1.5）
+- [Lyricify-Backgrounds](https://github.com/WXRIW/Lyricify-Backgrounds) — 梨形网格预设控制点来源（经 Pear-Wall 致谢保留署名，Apache-2.0）
+- [FlamingoSank](https://github.com/Yos-X/FlamingoSank) — 系统播控中心（输出切换器）ROM 自适应唤起参考（小米妙播 / 三星 MediaActivity / AOSP 分档，GPL-3.0）
+- [media-kit](https://github.com/Moriafly/media-kit) — 小米妙播可用性探测参考
+- [BoomingMusic](https://github.com/mardous/BoomingMusic) / [ArchiveTune](https://github.com/rukamori/ArchiveTune) — 播控面板启动失败回退与 Android 11+ 包可见性处理参考
+- [Mornye](https://github.com/mornyeapp/Mornye) — 年度回顾与歌词分享卡片的设计与交互参考（LGPL-3.0 / GPL-3.0）
+- [lyric-card-generator](https://github.com/spacedge/lyric-card-generator) — 歌词分享卡片的模板、封面动态取色与中文断行排版参考（AGPL-3.0）
+- [MotionPhotoStudio](https://github.com/yingxingyswx-design/MotionPhotoStudio) — 歌词分享卡片实况照片（Android Motion Photo 1.0 单文件）的 XMP 字段与封装格式参考（MIT）
+- [flutter\_quick\_video\_encoder](https://github.com/chipweinberger/flutter_quick_video_encoder) — 实况照片逐帧视频编码的 MediaCodec 流程与 RGBA→YUV420 转换口径参考（Unlicense）
 ***
 
 ## 👥 贡献者
@@ -462,6 +482,9 @@ A: 登录过期或者没有登录
   <a href="https://github.com/huaaaajjj"><img src="https://avatars.githubusercontent.com/u/170057899?v=4&s=80" width="80" height="80" alt="huaaaajjj" title="huaaaajjj" /></a>
   <a href="https://github.com/WeiErLiTeo"><img src="https://avatars.githubusercontent.com/u/222311740?v=4&s=80" width="80" height="80" alt="WeiErLiTeo" title="WeiErLiTeo" /></a>
   <a href="https://github.com/YYan99"><img src="https://avatars.githubusercontent.com/u/74341446?v=4&s=80" width="80" height="80" alt="YYan99" title="YYan99" /></a>
+  <a href="https://github.com/dwj20011206"><img src="https://avatars.githubusercontent.com/u/227370700?v=4&s=80" width="80" height="80" alt="dwj20011206" title="dwj20011206" /></a>
+  <a href="https://github.com/WhiteMoon319"><img src="https://avatars.githubusercontent.com/u/194059949?v=4&s=80" width="80" height="80" alt="WhiteMoon319" title="WhiteMoon319" /></a>
+  <a href="https://github.com/cainiao-DaDiao"><img src="https://avatars.githubusercontent.com/u/348711373?v=4&s=80" width="80" height="80" alt="cainiao-DaDiao" title="cainiao-DaDiao" /></a>
 </p>
 
 ***

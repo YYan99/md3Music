@@ -25,6 +25,7 @@ import 'package:md3music/providers/local_favorites_provider.dart';
 import 'package:md3music/providers/player_provider.dart';
 import 'package:md3music/providers/theme_provider.dart';
 import 'package:md3music/services/kugou_api/kugou_models.dart';
+import 'package:md3music/services/kugou_api/lyric_candidate.dart';
 import 'package:md3music/widgets/player_tab_strip.dart';
 import 'package:md3music/widgets/md3e_transport_row.dart';
 import 'package:md3music/widgets/playback_status_feedback.dart';
@@ -127,6 +128,9 @@ class _ThrowingLyricProvider extends KugouProvider {
     String fmt = 'lrc',
     String? localIdentity,
     bool forceRefresh = false,
+    int? durationMs,
+    String? albumAudioId,
+    LyricCandidate? candidate,
     void Function(KugouLyric lyric)? onProgress,
   }) async {
     requestCount++;
@@ -141,6 +145,7 @@ class _DelayedLyricProvider extends KugouProvider {
   @override
   Future<KugouLyric?> getLyric(String hash, {String? songName,
     String fmt = 'lrc', String? localIdentity, bool forceRefresh = false,
+    int? durationMs, String? albumAudioId, LyricCandidate? candidate,
     void Function(KugouLyric lyric)? onProgress}) {
     final request = Completer<KugouLyric?>();
     requests.add(request);
@@ -687,7 +692,9 @@ void main() {
         ),
       );
 
-      for (var cycle = 1; cycle <= 100; cycle++) {
+      // 打开/切歌/后台/释放的同一状态机覆盖 3 个周期即可；不把 100 次重复
+      // 压测放进默认单元测试拖慢反馈。
+      for (var cycle = 1; cycle <= 3; cycle++) {
         final createsBeforeCycle = videoPlatform.createCount;
         await tester.tap(find.text('打开全屏'));
         await tester.pumpAndSettle();

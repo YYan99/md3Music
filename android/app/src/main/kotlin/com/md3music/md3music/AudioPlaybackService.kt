@@ -36,10 +36,6 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
-import com.hchen.superlyricapi.SuperLyricData
-import com.hchen.superlyricapi.SuperLyricHelper
-import com.hchen.superlyricapi.SuperLyricLine
-import com.hchen.superlyricapi.SuperLyricWord
 import com.ryanheise.just_audio.AudioPlayer
 import io.flutter.plugins.GeneratedPluginRegistrant
 import io.github.proify.lyricon.provider.ConnectionListener
@@ -58,7 +54,6 @@ import io.github.proify.lyricon.lyric.model.Song
 
 class AudioPlaybackService : Service() {
     companion object {
-        const val CHANNEL_ID = "md3music_audio_playback"
         // 保活通知专用频道：以最低重要度静默显示，用户可长按进入系统通知设置关闭。
         // 通知对象常驻支撑 startForeground，避免服务被系统降级（DETACH 方案已废弃）。
         private const val LEGACY_KEEPALIVE_CHANNEL_ID = "md3music_keepalive"
@@ -134,6 +129,11 @@ class AudioPlaybackService : Service() {
         const val ACTION_SEARCH_ITEM_PLAY = "com.md3music.md3music.ACTION_SEARCH_ITEM_PLAY"
         const val EXTRA_SEARCH_ITEM_PAYLOAD = "searchItemPayload"
         const val EXTRA_SEARCH_ITEM_EXPIRED = "searchItemExpired"
+        // 2026-12-21（方案 B）：调用方用 startForegroundService() 拉起本服务时写入。
+        // 带此标记的 onStartCommand 必须履行一次 startForeground()（见
+        // satisfyForegroundStartContract），否则系统按 ForegroundServiceDidNotStartInTime
+        // 拆服务并在主线程抛 RemoteServiceException（2026-12-21 当天 4 次闪退的根因）。
+        const val EXTRA_FOREGROUND_START_REQUEST = "md3ExtraForegroundStartRequest"
 
         /**
          * 车机下电暂停开关的 SharedPreferences key。
@@ -145,10 +145,18 @@ class AudioPlaybackService : Service() {
 
         private const val TAG = "AudioPlaybackService"
 
+        // P0-5: WakeLock/WifiLock 兜底超时 10 分钟；持有满 5 分钟即滚动续期一次，
+        // 长播放期间锁不会因兜底超时到期而释放。
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 5 * 60 * 1000L
+
         // 静态变量用于跨组件传递 FlutterEngine
         private var staticFlutterEngine: FlutterEngine? = null
         private var wakeLock: PowerManager.WakeLock? = null
         private var wifiLock: WifiManager.WifiLock? = null
+
+        /// 上一次获得 WakeLock 的单调时间（elapsedRealtime），供滚动续期判定。
+        private var wakeLockHeldAtMs = 0L
 
         // 方案A：在线封面本地缓存（根治切歌空档）。内存缓存 key=artUrl，磁盘缓存按 URL hash 命名。
         // 命中内存/磁盘 → 免网络下载，切歌秒显；未命中才下载并写缓存。
@@ -166,6 +174,12 @@ class AudioPlaybackService : Service() {
                 Thread(runnable, "md3-cover-prefetch").apply { isDaemon = true }
             }
         )
+        // v69：兜底封面注入（injectCover）的在途去重，key=mediaId。
+        // 一次切歌会触发多次 _updateNotification（next 两处 + playing/duration 监听），
+        // 原先每次各排一个任务，2 线程 FIFO 队列里滞留大批旧歌任务，拖长「切歌后旧任务
+        // 才跑完、把旧歌元数据回写到新歌 item」的窗口。同歌只留一个在途任务。
+        private val pendingInjectMediaIds: MutableSet<String> =
+            java.util.concurrent.ConcurrentHashMap.newKeySet()
         private val coverMemoryCache = ByteSizeLruCache<String, Bitmap>(
             COVER_MEMORY_CACHE_MAX_BYTES,
         ) { bitmap -> bitmap.allocationByteCount.coerceAtLeast(1) }
@@ -173,13 +187,138 @@ class AudioPlaybackService : Service() {
         // 磁盘缓存上限（张）：超限清空最旧文件，避免无限增长
         private const val COVER_CACHE_MAX = 200
 
+        /**
+         * 从磁盘封面缓存读取某 URL 对应的位图（供桌面小组件在进程重启后恢复封面）。
+         *
+         * 小组件缓存是进程内存变量，进程被回收后归零，桌面重新拉取 RemoteViews 时
+         * 就只剩占位底（用户看到「封面经常丢失」）。这里复用通知链已落盘的
+         * `cover_cache/`，只做纯解码、不联网。
+         *
+         * 与 [getCachedCover] 的区别：那个是实例方法且会写内存缓存；本方法给
+         * 小组件进程级调用，命中即返回并回填内存缓存。
+         */
+        fun readCachedCoverFromDisk(context: Context, artUrl: String): Bitmap? {
+            if (artUrl.isEmpty()) return null
+            return try {
+                coverMemoryCache.get(artUrl)?.let {
+                    if (!it.isRecycled) return it
+                    coverMemoryCache.remove(artUrl)
+                }
+                val dir = File(context.cacheDir, COVER_CACHE_DIR)
+                val cacheFile = File(dir, artworkCacheFileName(artUrl))
+                if (!cacheFile.exists()) return null
+                val bmp = decodeSampledCoverFile(cacheFile) ?: return null
+                coverMemoryCache.put(artUrl, bmp)
+                ArtworkDiskCache.touch(cacheFile)
+                Log.d(TAG, "小组件封面磁盘恢复命中 url=$artUrl")
+                bmp
+            } catch (e: Exception) {
+                Log.w(TAG, "小组件封面磁盘恢复失败 url=$artUrl", e)
+                null
+            }
+        }
+
+        // P0-3：运行中的服务实例（同进程直调用；onCreate 置位、onDestroy 清空）。
+        // MainActivity 的 floating_lyric 通道据此直调蓝牙歌词 / 车机歌词 / LyricInfo，
+        // 省掉 startService(Intent) 的 AMS IPC；实例为空时调用方保留 Intent 兜底。
+        @Volatile
+        private var activeInstance: AudioPlaybackService? = null
+
+        /// 进程内是否已有存活的 AudioPlaybackService 实例（onCreate 置位、onDestroy 清空）。
+        /// MainActivity 据此决定通知更新走 startService（不制造新的 startForegroundService
+        /// 义务）还是 startForegroundService（需要真正拉起服务）。
+        @JvmStatic
+        fun hasActiveInstance(): Boolean = activeInstance != null
+
         /// Dart 已完成恢复的引擎身份；旧引擎迟到的 ready 不得放行新引擎命令。
         @Volatile
         private var playerReadyEngine: FlutterEngine? = null
 
+        /** 记录已完成玩家恢复的引擎（headless 与复用缓存引擎后的前台通道共用）。 */
+        @JvmStatic
+        fun markPlayerReady(engine: FlutterEngine) {
+            playerReadyEngine = engine
+        }
+
+        /**
+         * P0-3：蓝牙歌词 / 车机逐句 / LyricInfo 的同进程直达入口。
+         * 返回 true 表示活跃服务实例已处理；false 表示服务尚未创建，调用方走既有
+         * Intent 路径兜底（引擎进程还在但服务可能尚未 onCreate，不能直接丢弃）。
+         */
+        @JvmStatic
+        fun dispatchBluetoothLyric(text: String): Boolean {
+            val svc = activeInstance ?: return false
+            svc.applyBluetoothLyric(text)
+            return true
+        }
+
+        @JvmStatic
+        fun dispatchBluetoothLyricEnabled(enabled: Boolean): Boolean {
+            val svc = activeInstance ?: return false
+            svc.applyBluetoothLyricEnabled(enabled)
+            return true
+        }
+
+        @JvmStatic
+        fun dispatchCarWithLyricLine(text: String, enabled: Boolean): Boolean {
+            val svc = activeInstance ?: return false
+            svc.applyCarWithLyricLine(text, enabled)
+            return true
+        }
+
+        @JvmStatic
+        fun dispatchLyricInfoUpdate(
+            lyricInfo: String,
+            mediaId: String,
+            generation: Int,
+            hasTranslation: Boolean?,
+        ): Boolean {
+            val svc = activeInstance ?: return false
+            svc.applyLyricInfoUpdate(lyricInfo, mediaId, generation, hasTranslation)
+            return true
+        }
+
+        /** 返回 true 表示已直接处理 hideNotification；false 表示无活跃实例（前台通道安全丢弃）。 */
+        @JvmStatic
+        fun dispatchHideNotification(): Boolean {
+            val svc = activeInstance ?: return false
+            svc.performHideNotification()
+            return true
+        }
+
+        /// v69：`startForegroundService(intent)` 被系统拒绝（后台 FGS 限制）时，由 MainActivity
+        /// 在调 [injectCover] **之前**同步调用：showNotification 根本不会执行，但会话身份账本
+        /// （originalMediaId/originalTitle/originalArtist/metadataGeneration）与媒体3 先行帧
+        /// 必须照样推进到新歌 ——
+        /// 1) 否则账本停在上一首，之后任何 refreshMetadata → performMetadataRefresh 都会把
+        ///    旧歌标题（originalTitle）写回当前 item（「短暂回显上一首歌名」的另一入口）；
+        /// 2) 先行帧写下后 fork 代次随之 +1，上一首遗留的兜底封面任务在代次守卫即被拒。
+        /// 无活跃服务实例时直接返回（下一次 showNotification 会从空账本重新推进）。
+        @JvmStatic
+        fun onNotificationStartRejected(
+            mediaId: String,
+            title: String,
+            artist: String,
+            artUrl: String?,
+            fallbackFilePath: String?
+        ) {
+            val svc = activeInstance ?: return
+            svc.advanceSessionIdentityForRejectedStart(mediaId, title, artist, artUrl, fallbackFilePath)
+        }
+
         /// 当前是否正在播放（供 LockScreenLyricReceiver 判断锁屏时是否拉起歌词界面）。
+        ///
+        /// 只在 `updateNotification()` 里赋值，是通知更新的**副产物**，不是真实播放态的
+        /// 权威来源：后台/通知链停摆时会冻结成过期值。因此它不得再用于"要不要派发下电
+        /// 暂停"这类决策（2026-11-19 诊断包实证 15/15 次被它判死），只作日志字段；
+        /// [isNowPlayingUpdatedAt] 让日志能自证这个值有多旧。
         @Volatile
         var isNowPlaying = false
+
+        /// [isNowPlaying] 最近一次被通知链写入的墙钟时间（ms）。
+        /// 0 表示本次进程内从未更新过（诊断包据此判断"状态压根没同步过"）。
+        @Volatile
+        var isNowPlayingUpdatedAt = 0L
 
         /// MD3Music fork v40：解析 Dart 推来的原子随身听三棵列表快照——静态实现，
         /// 前台主引擎通道（MainActivity）与 headless 引擎通道（本服务）共用一处。
@@ -260,6 +399,11 @@ class AudioPlaybackService : Service() {
         ) {
             val effective = artUrl ?: fallbackFilePath ?: return
             val appContext = context.applicationContext
+            // v69：在**提交任务时**（主线程）锁死本次任务所属歌的代次。旧写法在任务
+            // 完成时读 AudioPlayer.currentMetadataGeneration()（那时已是最新代次），
+            // 旧歌任务永远盖着新代次章通过代次守卫 —— 正是「通知切歌后旧歌名回闪」的入口。
+            val requestGeneration = AudioPlayer.currentMetadataGeneration()
+            if (mediaId.isNotEmpty() && !pendingInjectMediaIds.add(mediaId)) return
             val accepted = coverArtworkExecutor.executePriority {
                 try {
                     val bmp = synchronized(coverDownloadLock(effective)) {
@@ -278,17 +422,94 @@ class AudioPlaybackService : Service() {
                     if (bmp != null && !bmp.isRecycled) {
                         // 降采样到 512px 后再注入，避免大图常驻内存
                         val display = resizeCoverBitmap(bmp, 512)
+                        // v69：代次用提交时捕获的 requestGeneration；跨歌身份由 fork 的
+                        // songKey 比对（setUrl mediaTag 的 songKey）兜底。两者都通过、真的
+                        // 落笔后才回调 —— 被 Discard stale 的旧歌任务不得再写小组件封面
+                        // （同根因的另一出口：小组件闪回旧歌封面）。
                         AudioPlayer.updateActiveSessionMetadata(
-                            mediaId, 0L, title, artist, display, effective)
-                        Log.i(TAG, "injectCover: 封面注入成功 title=" + title)
+                            mediaId,
+                            requestGeneration,
+                            title, artist, display, effective
+                        ) {
+                            // 回调在 player 线程（主线程）：小组件写盘/刷新挪到工作线程。
+                            try {
+                                Thread {
+                                    widgetCoverWriter(appContext, display, effective)
+                                    Log.i(TAG, "injectCover: 封面注入成功 title=" + title)
+                                }.start()
+                            } catch (e: Exception) {
+                                Log.w(TAG, "injectCover 回调异常 " + e.message)
+                            }
+                        }
                     } else {
                         Log.w(TAG, "injectCover: 封面加载失败 url=" + effective)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "injectCover 异常 " + e.message)
+                } finally {
+                    if (mediaId.isNotEmpty()) pendingInjectMediaIds.remove(mediaId)
                 }
             }
-            if (!accepted) Log.w(TAG, "封面注入队列已满，未能提交关键封面任务")
+            if (!accepted) {
+                if (mediaId.isNotEmpty()) pendingInjectMediaIds.remove(mediaId)
+                Log.w(TAG, "封面注入队列已满，未能提交关键封面任务")
+            }
+        }
+
+        /// 清空三个桌面小组件的封面（当前歌曲没有可用封面时调用）。
+        ///
+        /// 与 [widgetCoverWriter] 相对：那个写封面，这个把封面状态置空并刷新，
+        /// 让小组件回落到占位底。**切歌到无封面歌曲时必须调用** —— 否则小组件会
+        /// 继续显示上一首的封面，用户看到「歌名变了、封面还是上一首」的错配
+        /// （真机实测：切到内嵌封面与 MediaStore 缩略图都取不到的本地 mp3 时触发）。
+        private fun clearWidgetArtwork(context: Context) {
+            try {
+                WidgetArtworkState.setArtwork(context, null, null)
+                MusicWidgetProvider.notifyArtworkChanged(context)
+                CoverPlayerWidgetProvider.notifyArtworkChanged(context)
+                ConceptWidgetProvider.notifyArtworkChanged(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "clearWidgetArtwork 失败: ${e.message}", e)
+            }
+        }
+
+        /// 把封面同步给三个桌面小组件：落盘 + 写入小组件状态 + 触发刷新。
+        ///
+        /// 抽成函数是因为有两条封面产出的链路都要调它：
+        /// 1. `updateNotification` 的后台封面加载（主链路）；
+        /// 2. [injectCover]（服务启动被系统拒绝时的兜底链路）。
+        /// 早先只有主链路会写小组件状态，走兜底链路时小组件就只剩文字、封面空白。
+        private fun widgetCoverWriter(context: Context, display: Bitmap?, artUrl: String?) {
+            if (display == null || display.isRecycled) return
+            try {
+                artUrl?.let { putCoverCacheForWidget(context, it, display) }
+                // companion 内可用的是 resizeCoverBitmap（实例侧的 resizeBitmap 同逻辑）
+                WidgetArtworkState.setArtwork(
+                    context, resizeCoverBitmap(display, 400), artUrl)
+                MusicWidgetProvider.notifyArtworkChanged(context)
+                CoverPlayerWidgetProvider.notifyArtworkChanged(context)
+                ConceptWidgetProvider.notifyArtworkChanged(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "widgetCoverWriter 失败: ${e.message}", e)
+            }
+        }
+
+        /// 静态版封面落盘（供 [widgetCoverWriter] 在无 service 实例时调用）。
+        private fun putCoverCacheForWidget(context: Context, artUrl: String, bmp: Bitmap) {
+            try {
+                val dir = File(context.cacheDir, COVER_CACHE_DIR)
+                if (!dir.exists()) dir.mkdirs()
+                val cacheFile = File(dir, artworkCacheFileName(artUrl))
+                if (!cacheFile.exists()) {
+                    FileOutputStream(cacheFile).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                        out.flush()
+                    }
+                }
+                coverMemoryCache.put(artUrl, bmp)
+            } catch (e: Exception) {
+                Log.w(TAG, "小组件封面落盘失败 url=$artUrl", e)
+            }
         }
 
         /// 兜底封面加载：http(s) 在线下载（成功写入内存缓存）；非 http 或下载失败时
@@ -563,9 +784,10 @@ class AudioPlaybackService : Service() {
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "md3music::audio_playback"
                 )
-                // P0: 不再固定 24h 超时。播放期间持有，暂停/停止时由
-                // onStartCommand 与 ACTION_STOP 主动释放，避免 CPU 无法休眠耗电
-                wakeLock?.acquire()
+                // P0-5: 带 10 分钟兜底超时；正常播放由 renewWakeLocksIfNeeded 滚动
+                // 续期，异常退出（漏释放）时系统也会在超时后回收，避免 CPU 无法休眠。
+                wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+                wakeLockHeldAtMs = SystemClock.elapsedRealtime()
             }
             // 息屏后台网络挂起保护：播放期间同时持有 WifiLock，
             // 避免系统/ROM 在屏幕关闭后把 Wi-Fi 数据通路降级或挂起，
@@ -579,9 +801,36 @@ class AudioPlaybackService : Service() {
                         WifiManager.WIFI_MODE_FULL_HIGH_PERF,
                         "md3music::audio_playback"
                     )
+                    // WifiLock 系统 API 只提供无参 acquire()（无超时重载），
+                    // 兜底超时由 WakeLock 承担；WifiLock 随其同生命周期由 releaseWakeLock 释放。
                     wifiLock?.acquire()
                 } catch (_: Exception) {}
             }
+        }
+
+        /// P0-5: 滚动续期——锁已持有且距上次获得 ≥ 5 分钟：先释放再重新 acquire，
+        /// 重置兜底超时与计时。未持有（暂停/停止态）不主动获取；异常静默跳过。
+        fun renewWakeLocksIfNeeded() {
+            val wake = wakeLock
+            if (wake == null || !wake.isHeld) return
+            val now = SystemClock.elapsedRealtime()
+            if (wakeLockHeldAtMs != 0L &&
+                now - wakeLockHeldAtMs < WAKE_LOCK_RENEW_INTERVAL_MS
+            ) return
+            try {
+                wake.release()
+            } catch (_: Throwable) {}
+            try {
+                wake.acquire(WAKE_LOCK_TIMEOUT_MS)
+            } catch (_: Throwable) {}
+            wifiLock?.let { wifi ->
+                if (wifi.isHeld) {
+                    try { wifi.release() } catch (_: Throwable) {}
+                    // WifiLock 无超时重载，裸 acquire；兜底超时由 WakeLock 承担。
+                    try { wifi.acquire() } catch (_: Throwable) {}
+                }
+            }
+            wakeLockHeldAtMs = now
         }
 
         fun releaseWakeLock() {
@@ -593,6 +842,7 @@ class AudioPlaybackService : Service() {
                 if (it.isHeld) it.release()
             }
             wifiLock = null
+            wakeLockHeldAtMs = 0L
         }
 
         // Lyricon Provider 单例引用（companion 持有，方便 MainActivity channel 直接访问）
@@ -1058,9 +1308,10 @@ class AudioPlaybackService : Service() {
         /**
          * 注册 SuperLyric MethodChannel（Dart → 原生单向）。
          * 由 MainActivity（正常启动）与 setupHeadlessChannels（进程被杀唤醒）共用。
-         * Dart 端在切歌 / 歌词行变化时推送当前行，本 handler 组装 SuperLyricData
-         * 经 SuperLyricHelper.sendLyric 发布到系统服务。播放/暂停由 SuperLyric
-         * 自动监听 App 的 MediaSession 处理（sendStop），此处不手动发送。
+         * 4.0 契约下只有整首文档与清空两类调用：Dart 端在歌词就绪 / 切歌 / 推送偏好
+         * 变化 / 元数据回写时调用 publishLyric，关闭协议或无歌词时调用 clearLyric。
+         * 当前行与播放进度由 SuperLyric 依 App 的 MediaSession 自行推算，此通道不再
+         * 有逐行推送，也不发播放状态。
          */
         fun registerSuperLyricChannel(engine: FlutterEngine) {
             val channel = MethodChannel(
@@ -1068,51 +1319,15 @@ class AudioPlaybackService : Service() {
                 "com.md3music.md3music/super_lyric"
             )
             channel.setMethodCallHandler { call, result ->
-                if (call.method != "sendLyric") {
-                    result.notImplemented()
-                    return@setMethodCallHandler
-                }
-                val arg = call.arguments as? Map<*, *> ?: run {
-                    result.success(false)
-                    return@setMethodCallHandler
-                }
-                @Suppress("UNCHECKED_CAST")
-                val wordsRaw = arg["words"] as? List<Map<*, *>> ?: emptyList()
-                val words = wordsRaw.mapNotNull { w ->
-                    val text = w["text"] as? String ?: return@mapNotNull null
-                    val start = (w["start"] as? Number)?.toLong() ?: 0L
-                    val end = (w["end"] as? Number)?.toLong() ?: 0L
-                    SuperLyricWord(text, start, end)
-                }
-                val startTime = (arg["startTime"] as? Number)?.toLong() ?: 0L
-                val endTime = (arg["endTime"] as? Number)?.toLong() ?: 0L
-                val text = arg["text"] as? String
-                val translation = arg["translation"] as? String
-                val roma = arg["roma"] as? String
-
-                val data = SuperLyricData()
-                (arg["title"] as? String)?.let { data.setTitle(it) }
-                (arg["artist"] as? String)?.let { data.setArtist(it) }
-                if (!text.isNullOrEmpty()) {
-                    data.setLyric(SuperLyricLine(text, words.toTypedArray(), startTime, endTime))
-                }
-                if (!translation.isNullOrEmpty()) {
-                    data.setTranslation(SuperLyricLine(translation, startTime, endTime))
-                }
-                if (!roma.isNullOrEmpty()) {
-                    data.setSecondary(SuperLyricLine(roma, startTime, endTime))
-                }
-
-                try {
-                    SuperLyricHelper.sendLyric(data)
-                    android.util.Log.d("SuperLyricDebug",
-                        "sendLyric: title='${arg["title"]}', artist='${arg["artist"]}', " +
-                        "text='$text', words=${words.size}, translation='$translation', roma='$roma'")
-                    result.success(true)
-                } catch (e: Exception) {
-                    android.util.Log.w("SuperLyricDebug",
-                        "sendLyric failed: ${e.javaClass.simpleName}: ${e.message}")
-                    result.success(false)
+                when (call.method) {
+                    "publishLyric" -> SuperLyricPublisher.publish(
+                        call.arguments as? Map<*, *>
+                    ) { outcome -> result.success(outcome) }
+                    "clearLyric" -> SuperLyricPublisher.clear { outcome ->
+                        result.success(outcome)
+                    }
+                    "status" -> SuperLyricPublisher.status { info -> result.success(info) }
+                    else -> result.notImplemented()
                 }
             }
         }
@@ -1225,6 +1440,7 @@ class AudioPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         // 「划掉后台自动退出」：独立 stopWithTask 服务监听系统任务移除。
         SwipeExitPolicy.startTaskRemovalService(applicationContext)
         createNotificationChannel()
@@ -1235,7 +1451,9 @@ class AudioPlaybackService : Service() {
         // 锁屏歌词：动态注册 SCREEN_OFF/SCREEN_ON 广播（前台服务存活期间注册，
         // 比 manifest 静态广播在 MIUI 等 ROM 上更可靠）
         try {
-            lockScreenReceiver = LockScreenLyricReceiver()
+            lockScreenReceiver = LockScreenLyricReceiver { screenOn ->
+                dispatchScreenStateToDart(screenOn)
+            }
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
@@ -1293,11 +1511,9 @@ class AudioPlaybackService : Service() {
         // 创建 provider 后立即读 SharedPreferences 恢复 enabled，并通知 Dart
         // 端通过 auto_restored 事件触发重推当前歌曲。
         restoreLyriconStateIfNeeded()
-        // 注册 SuperLyric 发布者（应用播放服务启动即首次播放时注册，进程终止后系统自动清理；
-        // 播放/暂停由 SuperLyric 自动监听 App 的 MediaSession 处理）
-        try {
-            SuperLyricHelper.registerPublisher()
-        } catch (_: Exception) {}
+        // SuperLyric 4.0 无显式注册步骤：AAR 清单里的 superlyricapi_version_code 决定
+        // 准入等级，首次 publish 即由客户端自动完成登记（3.x 的 registerPublisher 已移除）。
+        // 播放/暂停由 SuperLyric 依 App 的 MediaSession 自行监听，这里不做任何登记。
         // 恢复蓝牙歌词开关：避免冷启动后开关丢失（Flutter 端也会再推一次，幂等）
         restoreBluetoothLyricState()
         // 方案B阶段1：绑定媒体3会话承载服务（实例化 host，供 fork 会话渲染 now playing 通知）。
@@ -1399,6 +1615,11 @@ class AudioPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 2026-12-21（方案 B）：带标记的 startForegroundService 请求必须先履约
+        // startForeground()（无论后面走哪个 action 分支）。
+        if (intent?.getBooleanExtra(EXTRA_FOREGROUND_START_REQUEST, false) == true) {
+            satisfyForegroundStartContract()
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1409,6 +1630,7 @@ class AudioPlaybackService : Service() {
                 foregroundStarted = false
                 releaseWakeLock()
                 isNowPlaying = false
+                isNowPlayingUpdatedAt = SystemClock.elapsedRealtime()
                 // 停止播放/退出 App 后锁屏歌词不应残留
                 LockScreenLyricActivity.dismiss()
                 stopSelf()
@@ -1422,7 +1644,7 @@ class AudioPlaybackService : Service() {
             ACTION_WIDGET_FM_SELECT_STATION, ACTION_WIDGET_FM_OPEN_TRACK,
             ACTION_WIDGET_FM_OPEN_PLAYER -> {
                 handleAction(intent)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             // MD3Music fork v40：原子随身听列表项点播——MSS 的 playFromMediaId 钩子
             // 转发进来，从引擎通道送 'vivoMixPlay' 给 Dart（岛点歌 = 改选曲目，不是
@@ -1463,24 +1685,24 @@ class AudioPlaybackService : Service() {
             }
             ACTION_MEDIA_BUTTON -> {
                 // 线控耳机唤醒播放：先保证前台服务状态（startForegroundService 必须尽快
-                // 调用 startForeground，否则 Android 12+ 会抛 ForegroundServiceDidNotStartInTimeException）
+                // 调用 startForeground，否则 Android 12+ 会抛 ForegroundServiceDidNotStartInTimeException）。
+                // P0-3：ensureForeground 内部已按「有无活跃媒体通知」收口——已有 1001
+                // 承载前台时不再发 1002，媒体键由 Media3 会话/服务链处理。
                 ensureForeground()
                 val command = intent?.getStringExtra(EXTRA_MEDIA_COMMAND) ?: "play"
                 // MD3Music fork v21：记录唤醒来源——"car"=车机绑定触发，headless 引擎
                 // 里要放开媒体会话创建（否则恢复了播放车机卡片也是空的）。
                 wakeFromCarBind = intent?.getStringExtra(EXTRA_WAKE_ORIGIN) == "car"
                 handleMediaButtonCommand(command)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPDATE_BT_LYRIC -> {
-                currentBtLyricText = intent?.getStringExtra(EXTRA_BT_LYRIC_TEXT) ?: ""
-                refreshMetadata()
-                return START_STICKY
+                applyBluetoothLyric(intent?.getStringExtra(EXTRA_BT_LYRIC_TEXT) ?: "")
+                return START_NOT_STICKY
             }
             ACTION_SET_BT_LYRIC_ENABLED -> {
-                bluetoothLyricEnabled = intent?.getBooleanExtra(EXTRA_BT_LYRIC_ENABLED, false) ?: false
-                refreshMetadata()
-                return START_STICKY
+                applyBluetoothLyricEnabled(intent?.getBooleanExtra(EXTRA_BT_LYRIC_ENABLED, false) ?: false)
+                return START_NOT_STICKY
             }
             // 适配 CarWith：车机投屏逐句歌词（前台 MainActivity / headless 通道都汇到这里）。
             ACTION_UPDATE_CAR_LYRIC -> {
@@ -1488,7 +1710,7 @@ class AudioPlaybackService : Service() {
                     intent?.getStringExtra(EXTRA_CAR_LYRIC_TEXT) ?: "",
                     intent?.getBooleanExtra(EXTRA_CAR_LYRIC_ENABLED, false) ?: false,
                 )
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPDATE_LYRIC_INFO -> {
                 applyLyricInfoUpdate(
@@ -1499,13 +1721,20 @@ class AudioPlaybackService : Service() {
                         intent.getBooleanExtra(EXTRA_HAS_LYRIC_TRANSLATION, false)
                     else null
                 )
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_REFRESH_FOREGROUND -> {
                 // 阶段8：桌面歌词关闭（让位结束），立即恢复保活前台
                 refreshKeepaliveForeground()
-                return START_STICKY
+                return START_NOT_STICKY
             }
+        }
+
+        // P0-4: sticky 重启拿不到 intent，无法恢复播放；非播放态下不再拉起空服务，
+        // 避免留下空标题保活通知与无人管理的 FGS。播放连续性靠 FGS，不靠 sticky。
+        if (intent == null && !lastIsPlaying) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val mediaId = intent?.getStringExtra(EXTRA_MEDIA_ID) ?: ""
@@ -1550,7 +1779,30 @@ class AudioPlaybackService : Service() {
             isFavorited
         )
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    /// P0-3：onStartCommand（Intent 兜底路径）与 headless / 前台通道直调共用。
+    private fun applyBluetoothLyric(text: String) {
+        currentBtLyricText = text
+        refreshMetadata()
+    }
+
+    private fun applyBluetoothLyricEnabled(enabled: Boolean) {
+        bluetoothLyricEnabled = enabled
+        refreshMetadata()
+    }
+
+    /// P0-3：hideNotification 的共用实现（headless 通道 / 前台复用缓存引擎通道）。
+    private fun performHideNotification() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        // MD3Music fork v34：同 ACTION_STOP，前台登记撤销后复位标志。
+        foregroundStarted = false
+        releaseWakeLock()
+        isNowPlaying = false
+        isNowPlayingUpdatedAt = SystemClock.elapsedRealtime()
+        LockScreenLyricActivity.dismiss()
+        stopSelf()
     }
 
     private fun applyLyricInfoUpdate(
@@ -1853,6 +2105,23 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    /// 保活通知 Builder（渠道 KEEPALIVE_CHANNEL_ID，通知 id 固定 [NOTIFICATION_ID]）。
+    /// 渠道必须与 showNotification/refreshKeepaliveForeground 一致：旧的 md3music_audio_playback
+    /// 渠道曾发「准备播放」占位，随后保活通知换渠道发布，两个渠道的通知被
+    /// SystemUI 当成两条并存 —— 播放后「准备播放」仍滞留通知栏（issue #245）。
+    private fun buildKeepaliveNotification(): NotificationCompat.Builder =
+        NotificationCompat.Builder(this, KEEPALIVE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle("")
+            .setContentText(KEEPALIVE_NOTIFICATION_TEXT)
+            .setContentIntent(launchPendingIntent())
+            .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setSilent(true)
+
     /// 前台服务占位通知：唤醒场景下服务可能刚被 startForegroundService 拉起，
     /// 需要尽快进入前台。媒体3会话通知接管内容渲染（MD3MusicMediaSessionService
     /// 的 provider 链），本占位只负责在 5s 死线内完成 startForeground 登记并
@@ -1860,16 +2129,47 @@ class AudioPlaybackService : Service() {
     /// foregroundStarted 只在成功后置位）。
     private fun ensureForeground() {
         if (foregroundStarted) return
+        // P0-3: 已有活跃 Media3 会话通知（1001）承载前台时，1002 保活通知冗余，
+        // 不再 startForeground 发布；仅无媒体会话（桌面歌词常驻等）才走占位前台。
+        if (AudioPlayer.hasActiveMediaNotification()) return
         try {
-            val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setContentTitle("md3music")
-                .setContentText("准备播放")
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-            startForegroundDetached(builder)
+            startForegroundDetached(buildKeepaliveNotification())
         } catch (_: Exception) {}
+    }
+
+    /// 2026-12-21（方案 B · 后台 startForegroundService 死线）：调用方用
+    /// startForegroundService() 拉起本服务时（Intent 带 [EXTRA_FOREGROUND_START_REQUEST]），
+    /// 本次 onStartCommand 必须留下一次 startForeground() 调用，否则系统按
+    /// ForegroundServiceDidNotStartInTime 拆服务，并在主线程抛 RemoteServiceException
+    /// 直接闪退（Android 17 / HyperOS 实测后台请求约 0.5 秒就结算）。
+    ///
+    /// - 已在保活前台（foregroundStarted）→ 同 id 重复 startForeground 幂等履约；
+    /// - 无 Media3 媒体通知 → 走 ensureForeground 正式登记 1002 保活前台；
+    /// - 已有 Media3 通知（1001）承载前台（P0-3 不并发布 1002）→ 先 startForeground
+    ///   履约，随即 stopForeground 摘除，不常驻、不与 1001 并存。
+    private fun satisfyForegroundStartContract() {
+        if (foregroundStarted) {
+            try {
+                startForeground(NOTIFICATION_ID, buildKeepaliveNotification().build())
+            } catch (_: Throwable) {}
+            return
+        }
+        if (!AudioPlayer.hasActiveMediaNotification()) {
+            ensureForeground()
+            return
+        }
+        try {
+            startForeground(NOTIFICATION_ID, buildKeepaliveNotification().build())
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+            Log.d(TAG, "foreground start contract satisfied transiently (media notification active)")
+        } catch (e: Throwable) {
+            Log.w(TAG, "satisfyForegroundStartContract rejected: ${e.javaClass.simpleName}: ${e.message}")
+            // 未能进入前台（系统拒绝等）→ 自停，撤掉未履约的 fgRequired，避免死线二次崩溃。
+            if (!foregroundStarted) {
+                try { stopSelf() } catch (_: Throwable) {}
+            }
+        }
     }
 
     /// 桌面歌词关闭后立即确认播放服务仍处于保活前台。
@@ -1880,6 +2180,15 @@ class AudioPlaybackService : Service() {
         // 避免「停止播放后关桌面歌词」残留一个常驻前台服务。
         if (!lastIsPlaying) {
             try { stopSelf() } catch (_: Throwable) {}
+            return
+        }
+        // P0-3: 已有活跃媒体通知承载前台时不重建 1002；摘掉本服务旧的保活登记，
+        // 避免与 1001 并存。服务保留（仍承担歌词/车机回调转发），不 stopSelf。
+        if (AudioPlayer.hasActiveMediaNotification()) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundStarted = false
+            } catch (_: Throwable) {}
             return
         }
         try {
@@ -2197,6 +2506,17 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    /**
+     * P0-1：把全局屏幕亮灭转发给 Dart（未开启桌面悬浮窗时同样生效）。
+     * 与 FloatingLyricService 的转发重复到达时 Dart 侧按幂等处理。
+     */
+    private fun dispatchScreenStateToDart(screenOn: Boolean) {
+        val engine = obtainFlutterEngine() ?: return
+        runOnMainThread {
+            ScreenStateBridge.dispatchScreenState(engine, screenOn)
+        }
+    }
+
     /// 为后台（headless）FlutterEngine 注册原生端 MethodChannel handler。
     /// MainActivity 正常启动时会注册完整 handler（含桌面歌词等）；进程被杀后由
     /// 本服务兜底注册，保证通知栏 / MediaSession 在唤醒场景下仍能正常更新。
@@ -2208,7 +2528,7 @@ class AudioPlaybackService : Service() {
             ).setMethodCallHandler { call, result ->
                 when (call.method) {
                     "playerReady" -> {
-                        playerReadyEngine = engine
+                        markPlayerReady(engine)
                         Log.i(
                             TAG,
                             "headless playerReady received for engine=${System.identityHashCode(engine)}",
@@ -2256,13 +2576,7 @@ class AudioPlaybackService : Service() {
                         result.success(true)
                     }
                     "hideNotification" -> {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        // MD3Music fork v34：同 ACTION_STOP，前台登记撤销后复位标志。
-                        foregroundStarted = false
-                        releaseWakeLock()
-                        isNowPlaying = false
-                        LockScreenLyricActivity.dismiss()
-                        stopSelf()
+                        performHideNotification()
                         result.success(true)
                     }
                     "prefetchCover" -> {
@@ -2272,13 +2586,11 @@ class AudioPlaybackService : Service() {
                         result.success(true)
                     }
                     "updateBluetoothLyric" -> {
-                        currentBtLyricText = call.argument<String>("lyric") ?: ""
-                        refreshMetadata()
+                        applyBluetoothLyric(call.argument<String>("lyric") ?: "")
                         result.success(true)
                     }
                     "setBluetoothLyricEnabled" -> {
-                        bluetoothLyricEnabled = call.argument<Boolean>("enabled") ?: false
-                        refreshMetadata()
+                        applyBluetoothLyricEnabled(call.argument<Boolean>("enabled") ?: false)
                         result.success(true)
                     }
                     // 适配 CarWith：车机投屏逐句歌词——headless 无 Activity，不过 Intent，
@@ -2326,10 +2638,17 @@ class AudioPlaybackService : Service() {
                     "isFloatingLyricWindowRunning" -> {
                         result.success(FloatingLyricService.isRunning && FloatingLyricService.viewAdded)
                     }
+                    "isScreenOn" -> {
+                        result.success(ScreenStateBridge.isScreenOn(this))
+                    }
                     "hasOverlayPermission" -> {
                         result.success(
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(this) else true
                         )
+                    }
+                    "setStatusBarLyricMode" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        result.success(FloatingLyricChannel.applyStatusBarMode(this, enabled))
                     }
                     "startFloatingLyric" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
@@ -2341,6 +2660,11 @@ class AudioPlaybackService : Service() {
                                 result.success(true)
                             } else {
                                 try {
+                                    getSharedPreferences(FloatingLyricService.PREFS_STATUS_NAME, MODE_PRIVATE)
+                                        .edit()
+                                        .putBoolean(FloatingLyricService.KEY_STATUS_MODE,
+                                            call.argument<Boolean>("statusBarMode") ?: false)
+                                        .apply()
                                     startService(
                                         Intent(this, FloatingLyricService::class.java).apply {
                                             action = FloatingLyricService.ACTION_UPDATE_LYRIC
@@ -2356,75 +2680,39 @@ class AudioPlaybackService : Service() {
                         }
                     }
                     "stopFloatingLyric" -> {
-                        try {
-                            startService(
-                                Intent(this, FloatingLyricService::class.java).apply {
-                                    action = FloatingLyricService.ACTION_STOP
-                                }
-                            )
+                        if (FloatingLyricChannel.stopRunningService()) {
                             result.success(true)
-                        } catch (e: Exception) {
-                            result.error("SERVICE_START_FAILED", e.message, null)
+                        } else {
+                            try {
+                                startService(
+                                    Intent(this, FloatingLyricService::class.java).apply {
+                                        action = FloatingLyricService.ACTION_STOP
+                                    }
+                                )
+                                result.success(true)
+                            } catch (e: Exception) {
+                                result.error("SERVICE_START_FAILED", e.message, null)
+                            }
                         }
                     }
                     "updateLyric" -> {
-                        val svc = FloatingLyricService.instance
-                        if (svc == null) {
-                            result.success(true)
-                        } else {
-                            val wordsRaw = call.argument<List<Object>>("words")
-                            val wordsJson = if (wordsRaw != null) {
-                                try {
-                                    org.json.JSONArray(wordsRaw).toString()
-                                } catch (e: Exception) {
-                                    "[]"
-                                }
-                            } else {
-                                "[]"
-                            }
-                            svc.handleUpdateLyric(
-                                call.argument<String>("lyric") ?: "",
-                                call.argument<String>("nextLyric") ?: "",
-                                call.argument<String>("placeholder") ?: "",
-                                wordsJson,
-                                call.argument<Number>("positionMs")?.toLong() ?: 0L
-                            )
-                            result.success(true)
-                        }
+                        FloatingLyricChannel.applyUpdateLyric(call)
+                        result.success(true)
                     }
                     "updateTitle" -> {
-                        // MainActivity 侧同样为空实现（FloatingLyricService 仅记录标题，窗口不再用）。
+                        // 窗口不再使用标题：MainActivity 与 headless 统一为空实现。
                         result.success(true)
                     }
                     "updateProgress" -> {
-                        FloatingLyricService.instance?.handleUpdateProgress(
-                            call.argument<Number>("position")?.toLong() ?: 0L,
-                            call.argument<Number>("duration")?.toLong() ?: 0L
-                        )
+                        FloatingLyricChannel.applyUpdateProgress(call)
                         result.success(true)
                     }
                     "setPlaying" -> {
-                        FloatingLyricService.instance?.handleSetPlaying(
-                            call.argument<Boolean>("isPlaying") ?: false
-                        )
+                        FloatingLyricChannel.applySetPlaying(call)
                         result.success(true)
                     }
                     "setDesktopLyricConfig" -> {
-                        FloatingLyricService.instance?.handleSetConfig(
-                            call.argument<Double>(FloatingLyricService.EXTRA_FONT_SIZE)?.toFloat(),
-                            call.argument<Double>(FloatingLyricService.EXTRA_DISPLAY_SCALE)?.toFloat(),
-                            call.argument<Boolean>(FloatingLyricService.EXTRA_DOUBLE_LINE),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_OPACITY) as? Number)?.toInt(),
-                            call.argument<Boolean>(FloatingLyricService.EXTRA_LOCKED),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_GRADIENT_START) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_GRADIENT_END) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_UNPLAYED_COLOR) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_COLOR_MODE) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_PRESET_INDEX) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_CUSTOM_GRAD_START) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_CUSTOM_GRAD_END) as? Number)?.toInt(),
-                            (call.argument<Any?>(FloatingLyricService.EXTRA_CUSTOM_UNPLAYED) as? Number)?.toInt()
-                        )
+                        FloatingLyricChannel.applyDesktopConfig(call)
                         result.success(true)
                     }
                     "seekTo" -> {
@@ -2533,7 +2821,7 @@ class AudioPlaybackService : Service() {
     }
 
     /**
-     * 车机信号总入口：判开关 → 写诊断日志 → 判播放态 → 派发。
+     * 车机信号总入口：判开关 → 写诊断日志 → 派发。
      *
      * 开关关闭时**内存/Logcat 保持静默**（RingLog 不写，保证"关闭 = 与旧版本无差别"），
      * 但落盘文件 [CarPowerLogFile] 仍记一行到达：否则下次拿诊断包无法区分
@@ -2542,6 +2830,13 @@ class AudioPlaybackService : Service() {
      *
      * 开关开启时的日志走 [RingLog]（Log.i + 进程内环形缓冲双写）+ 落盘双通道：
      * 环形给"当场看"，落盘给"断电后看"。
+     *
+     * **不再用 [isNowPlaying] 做闸门**（2026-11-19 诊断包实证）：该值只在
+     * `updateNotification()` 里赋值，是通知更新的副产物，后台/通知链停摆时会冻结成
+     * 过期值。记录期内 15 次下电信号全部走 `signal ignored (not playing)`、
+     * `power-down -> dispatch` 命中 0 次——功能因此从未生效。下电是"无论是否在播都该
+     * 收摊"的事件，对已暂停的播放器再发一次 pause 是幂等无害的，所以这里一律派发，
+     * 把 [isNowPlaying] 降级为**日志字段**（下次诊断包据此判断状态是否可信）。
      */
     private fun handleCarPowerSignal(action: String) {
         if (!isCarPowerOffPauseEnabled(this)) {
@@ -2555,13 +2850,17 @@ class AudioPlaybackService : Service() {
             return
         }
         val command = CarPowerSignal.commandFor(action, enabled = true) ?: return
-        if (!isNowPlaying) {
-            RingLog.i("CarPower", "signal ignored (not playing): action=$action")
-            CarPowerLogFile.write(this, "signal ignored (not playing): action=$action")
-            return
+        // playing/since 只是日志字段，不参与决策：`since` 为 -1 表示本次进程内通知链
+        // 从未写过 isNowPlaying（该值无意义），否则是它距今多少秒——数值大即说明
+        // 通知链已停摆，历史版本的 `if (!isNowPlaying) return` 正是在这种状态下丢信号。
+        val since = if (isNowPlayingUpdatedAt > 0L) {
+            (SystemClock.elapsedRealtime() - isNowPlayingUpdatedAt) / 1000L
+        } else {
+            -1L
         }
-        RingLog.i("CarPower", "power-down -> dispatch $command (action=$action)")
-        CarPowerLogFile.write(this, "power-down -> dispatch $command (action=$action)")
+        val detail = "action=$action, playing=$isNowPlaying, since=${since}s"
+        RingLog.i("CarPower", "power-down -> dispatch $command ($detail)")
+        CarPowerLogFile.write(this, "power-down -> dispatch $command ($detail)")
         // 复用线控同一条 Dart 派发链：Dart 侧 pause 会同步通知、媒体会话与播放状态，
         // 直接在原生层 pause 播放器会造成「通知栏还在播 / 进度条不动」的状态撕裂。
         handleMediaButtonCommand(command)
@@ -2590,36 +2889,13 @@ class AudioPlaybackService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
-            
-            // 删除旧渠道（如果存在且配置不正确）- Android 8+ 渠道一旦创建无法修改，必须删除重建
+
+            // 彻底移除旧「音乐播放」渠道：它曾发「准备播放」占位通知，与保活通知
+            // 并存导致通知栏残留（issue #245）。删除渠道会连带清除该渠道下已发布
+            // 的通知，升级安装后旧残留一并消失；新占位已改用 KEEPALIVE_CHANNEL_ID。
             try {
-                val existingChannel = manager.getNotificationChannel(CHANNEL_ID)
-                if (existingChannel != null) {
-                    // 阶段6：重要度改为 MIN（保活通知彻底隐藏/最小化），旧渠道需删除重建
-                    if (existingChannel.importance != NotificationManager.IMPORTANCE_MIN ||
-                        existingChannel.sound != null) {
-                        manager.deleteNotificationChannel(CHANNEL_ID)
-                    }
-                }
+                manager.deleteNotificationChannel("md3music_audio_playback")
             } catch (_: Exception) {}
-            
-            // 创建静音通知渠道 - 修复荣耀/vivo 手机通知提示音问题
-            // 阶段7：IMPORTANCE_MIN + 常驻 startForeground（不 DETACH），保活通知只出现在
-            // 折叠的「其他通知」区（或 DETACH 已移除的旧行为不再使用），不产生打扰；
-            // 渠道静音（setSound null）避免部分 ROM 通知「叮咚响」。
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "音乐播放",
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
-                description = "音乐播放控制（静默保活）"
-                setShowBadge(false)
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
-                // 关键修复：禁用声音和震动
-                setSound(null, null)
-                enableVibration(false)
-            }
-            manager.createNotificationChannel(channel)
 
             // 保活通知专用频道：最低重要度静默显示；用户可长按通知进入系统设置关闭。
             try {
@@ -2718,6 +2994,31 @@ class AudioPlaybackService : Service() {
         if (artUrl.isNullOrEmpty()) return
         if (!artUrl.startsWith("http://") && !artUrl.startsWith("https://")) return
         enqueueCoverPrefetch(applicationContext, artUrl)
+    }
+
+    /// v68：把封面源规整成媒体3 位图加载器（DefaultBitmapLoader）能解析的 URI。
+    ///
+    /// 为什么必须规整：`showNotification` 的封面源有三种口径（在线 http(s)、
+    /// content://、以及**裸文件路径**——本地歌与在线已缓存歌都走 fallbackFilePath）。
+    /// 裸路径直接 `Uri.parse()` 会得到 scheme=null 的 URI，媒体3 的位图加载器只
+    /// 认 file/content/http(s)/resource，见到无 scheme 直接放弃 → 先行帧退化成
+    /// 空封面。`local://` 是本 App 私有约定，也要换成 `file://`。
+    /// 无封面源返回 null（调用方据此清掉继承的旧封面 uri，而不是留着上一首的）。
+    private fun normalizeSessionArtUri(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        return try {
+            when {
+                raw.startsWith("http://") || raw.startsWith("https://") -> raw
+                raw.startsWith("content://") -> raw
+                raw.startsWith("file://") -> raw
+                raw.startsWith("local://") ->
+                    "file://" + raw.substring("local://".length)
+                else -> "file://" + raw
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "normalizeSessionArtUri 失败 raw=$raw ${e.message}")
+            null
+        }
     }
 
     /// 根据 URI 类型加载封面 Bitmap，支持：
@@ -2849,6 +3150,61 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    /// v69：推进「会话身份账本」——showNotification 与 FGS 被拒兜底分支共用同一口径。
+    /// 仅真换歌（mediaId 非空且变化）才推进代次并清 lyric 缓存；随后缓存稳定歌曲元数据
+    /// （originalTitle/originalArtist/lastArtUrl，蓝牙歌词不能覆盖此处）。返回推进后的代次。
+    /// v71：代次改为向 fork 的进程级单调分配器领取（`AudioPlayer.nextSessionMetadataGeneration`）。
+    /// 硬规则：**禁止 Service 实例内自增**——AudioPlayer/latest 水位随 FlutterEngine 进程内常驻，
+    /// 而本 Service 会被 idle keepalive / 前台启动被拒 / 系统回收独立销毁重建；实例内从 0 重计
+    /// 会让新请求长期小于旧水位，被 fork 的 registerExternalMetadataGeneration 静默拒绝，
+    /// 表现为偶发不补传 MediaSession 封面，直到服务侧计数重新追平旧水位（手动切几首）才恢复。
+    private fun advanceSessionIdentity(
+        mediaId: String,
+        title: String,
+        artist: String,
+        artUrl: String?
+    ): Long {
+        if (mediaId.isNotEmpty() && mediaId != originalMediaId) {
+            originalMediaId = mediaId
+            metadataGeneration = AudioPlayer.nextSessionMetadataGeneration()
+            if (currentLyricInfoMediaId.isNotEmpty() &&
+                currentLyricInfoMediaId != mediaId) {
+                currentLyricInfo = ""
+                hasLyricTranslation = false
+                lastShownLyricInfo = ""
+            }
+        }
+        originalTitle = title
+        originalArtist = artist
+        lastArtUrl = artUrl
+        return metadataGeneration
+    }
+
+    /// v69：FGS 被拒分支（showNotification 不会跑）下的账本推进 + 媒体3 先行帧。
+    /// 与 showNotification 的 prewrite 帧完全同口径（标题/清旧封面/写新封面 uri），
+    /// 但不动播放态/WakeLock/自定义按钮等其他通知链状态。
+    private fun advanceSessionIdentityForRejectedStart(
+        mediaId: String,
+        title: String,
+        artist: String,
+        artUrl: String?,
+        fallbackFilePath: String?
+    ) {
+        val gen = advanceSessionIdentity(mediaId, title, artist, artUrl)
+        val requestMediaId = mediaId.ifEmpty { originalMediaId }
+        val prewriteArtUri = normalizeSessionArtUri(artUrl ?: fallbackFilePath)
+        Log.i(
+            TAG,
+            "FGS rejected → 兜底推进会话身份 mediaIdHash=${requestMediaId.hashCode()} " +
+                "gen=$gen title=$title"
+        )
+        if (requestMediaId.isNotEmpty()) {
+            AudioPlayer.prewriteActiveSessionTitleArtist(
+                requestMediaId, gen, originalTitle, originalArtist, prewriteArtUri
+            )
+        }
+    }
+
     private fun showNotification(
         mediaId: String,
         title: String,
@@ -2861,30 +3217,26 @@ class AudioPlaybackService : Service() {
         desktopLyricEnabled: Boolean = false,
         isFavorited: Boolean = false
     ) {
-        if (mediaId.isNotEmpty() && mediaId != originalMediaId) {
-            originalMediaId = mediaId
-            metadataGeneration++
-            if (currentLyricInfoMediaId.isNotEmpty() &&
-                currentLyricInfoMediaId != mediaId) {
-                currentLyricInfo = ""
-                hasLyricTranslation = false
-                lastShownLyricInfo = ""
-            }
-        }
+        // 缓存稳定歌曲元数据。蓝牙歌词不能再覆盖 SystemUI 正在消费的同一 MediaSession。
+        // v69：身份推进抽到 advanceSessionIdentity，与「FGS 被拒」兜底分支共用同一口径，
+        // 保证 showNotification 没跑时账本也不会停在上一首。
+        advanceSessionIdentity(mediaId, title, artist, artUrl)
         val requestMediaId = mediaId.ifEmpty { originalMediaId }
         val requestGeneration = metadataGeneration
-        // 缓存稳定歌曲元数据。蓝牙歌词不能再覆盖 SystemUI 正在消费的同一 MediaSession。
-        originalTitle = title
-        originalArtist = artist
-        lastArtUrl = artUrl
         lastIsPlaying = isPlaying
         if (isPlaying && currentLyricInfo.isNotEmpty()) {
             startVivoAtomicTimer()
         } else {
             stopVivoAtomicTimer()
         }
-        // 同步「正在播放」状态，供锁屏歌词广播（ACTION_SCREEN_OFF）判断
+        // 同步「正在播放」状态，供锁屏歌词广播（ACTION_SCREEN_OFF）判断。
+        // 同时记下写入时刻：该值是否可信由「距今多久」决定，日志里一并输出
+        // （见 handleCarPowerSignal 的 `since=Ns`）。
         isNowPlaying = isPlaying
+        isNowPlayingUpdatedAt = SystemClock.elapsedRealtime()
+        // P0-5: 播放中每次通知刷新滚动续期 WakeLock/WifiLock，避免长播放下
+        // 10 分钟兜底超时到期后锁被释放；暂停/停止走 releaseWakeLock。
+        if (isPlaying) renewWakeLocksIfNeeded()
         lastDesktopLyricEnabled = desktopLyricEnabled
         lastIsFavorited = isFavorited
         lastDuration = duration
@@ -2919,11 +3271,19 @@ class AudioPlaybackService : Service() {
 
         // 封面加载：支持 http(s):// / content:// / local:// / file:// / 文件路径
         val effectiveArtUrl = artUrl ?: fallbackFilePath
+        // v68：先行帧要写入 artworkUri，媒体3 的位图加载器只认可解析的 URI——
+        // 裸文件路径 / local:// 一律规整成 file://，否则先行帧会带着一个加载不到
+        // 的 uri，系统退化成空封面（可接受），但会把新歌封面白等一轮。
+        val prewriteArtUri = normalizeSessionArtUri(effectiveArtUrl)
 
         // 先立即进入前台（保活通知常驻，避免 startForegroundService 的 5 秒限制；
         // 不再 DETACH，防止服务被系统降级导致后台网络受限）；
         // 元数据由媒体3会话注入（见下），无需本服务发布 MediaSession 元数据。
-        startForegroundDetached(builder)
+        // P0-3: 已有活跃媒体3会话通知（1001）承载前台时，1002 保活通知冗余，
+        // 不再 startForeground 发布；元数据刷新照常走 Media3 会话。
+        if (!AudioPlayer.hasActiveMediaNotification()) {
+            startForegroundDetached(builder)
+        }
         scheduleMetadataRefresh()
 
         // P0: 不再广播「无 bitmap」的首帧 metadata——SystemUI 控制中心主面板
@@ -2939,11 +3299,16 @@ class AudioPlaybackService : Service() {
         // v67：改走 prewrite 变体——切歌瞬间 item 还是上一首，常规严格身份校验会
         // 把新歌标题当"不匹配数据"丢弃（车机"很久才切换、一直显示上一首"的根因），
         // prewrite 仅保留 generation 守卫。
+        // v68：一并把新歌封面源下发（artUri）。v67 只写 title/artist，上一首的
+        // artworkData/artworkUri/albumTitle 被原样继承 —— 系统在「取新歌播放地址」
+        // 的整个窗口里显示「新歌名 + 旧封面/旧专辑」，观感就是标题先跳到下一首、
+        // 随后旧信息又闪一次。传了封面源，先行帧就是整份新歌快照。
         if (!isMetadataRequestCurrent(requestMediaId, requestGeneration)) {
             // 已是旧请求：连轻量首帧都不必发。
         } else {
             AudioPlayer.prewriteActiveSessionTitleArtist(
-                requestMediaId, requestGeneration, displayTitle, displayArtist)
+                requestMediaId, requestGeneration, displayTitle, displayArtist,
+                prewriteArtUri)
         }
         if (!effectiveArtUrl.isNullOrEmpty()) {
             Log.d(TAG, "触发后台封面加载 effectiveArtUrl=$effectiveArtUrl fallback=$fallbackFilePath")
@@ -2977,14 +3342,9 @@ class AudioPlaybackService : Service() {
                         // 单次 setMetadata Binder 负载 ~2MB → ~256KB
                         lastArtThumb = resizeBitmap(displayBitmap, 256)
                         // 同步封面到桌面小组件（与通知栏/MediaSession 一致）
-                        MusicWidgetProvider.cachedArtwork = resizeBitmap(displayBitmap, 200)
-                        // 2×2 封面小部件：全幅背景需要更高分辨率，单独缓存 400px
-                        CoverPlayerWidgetProvider.cachedArtwork = resizeBitmap(displayBitmap, 400)
-                        // 概念版 4×1 小部件：圆形封面 32dp + 卡片渐变底取色，同样用 400px
-                        ConceptWidgetProvider.cachedArtwork = resizeBitmap(displayBitmap, 400)
-                        MusicWidgetProvider.notifyArtworkChanged(this@AudioPlaybackService)
-                        CoverPlayerWidgetProvider.notifyArtworkChanged(this@AudioPlaybackService)
-                        ConceptWidgetProvider.notifyArtworkChanged(this@AudioPlaybackService)
+                        // 统一走 widgetCoverWriter：落盘 + 写小组件状态 + 刷新通知，
+                        // 与 injectCover 兜底路径共用同一份实现（避免两处口径分叉）。
+                        widgetCoverWriter(this@AudioPlaybackService, displayBitmap, effectiveArtUrl)
 
                         // 封面同步注入 just_audio 的媒体3 会话（该会话无封面，播放中会被 SystemUI
                         // 提为控制中心顶层）。用官方 replaceMediaItem 同 uri 替换当前 MediaItem，
@@ -3004,6 +3364,10 @@ class AudioPlaybackService : Service() {
                         // 封面链路日志：所有来源均失败 → MediaSession 无 bitmap
                         Log.w(TAG, "封面后台加载失败(所有来源返回 null) effectiveArtUrl=$effectiveArtUrl " +
                                 "MediaSession 将缺失 ART bitmap")
+                        // 小组件也必须清空封面：否则会继续显示**上一首**的封面（张冠李戴），
+                        // 比显示占位底更糟 —— 用户看到的是「歌名变了但封面还是上一首的」。
+                        // 清空后小组件走占位底，与「当前歌曲确实没有封面」的事实一致。
+                        clearWidgetArtwork(this@AudioPlaybackService)
                         // 封面确实失败：兜底同步标题到媒体3会话（媒体3 Metadata 由 ExoPlayer
                         // 播放内容自驱动，此处仅保证标题/艺术家正确）
                         AudioPlayer.updateActiveSessionTitleArtist(
@@ -3011,6 +3375,8 @@ class AudioPlaybackService : Service() {
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "封面后台线程异常 ${e.message}", e)
+                    // 异常同样清空小组件封面（同上：不能留着上一首的图）
+                    clearWidgetArtwork(this@AudioPlaybackService)
                     // 异常也兜底同步标题到媒体3会话
                     AudioPlayer.updateActiveSessionTitleArtist(
                         requestMediaId, requestGeneration, displayTitle, displayArtist)
@@ -3018,6 +3384,8 @@ class AudioPlaybackService : Service() {
             }.start()
         } else {
             Log.w(TAG, "无有效封面源(artUrl、fallback 均为空)，MediaSession 无封面")
+            // 无封面源：小组件同样清空（不留上一首的封面）
+            clearWidgetArtwork(this@AudioPlaybackService)
             // 无封面源：同步标题到媒体3会话（保证标题/艺术家正确）
             AudioPlayer.updateActiveSessionTitleArtist(
                 requestMediaId, requestGeneration, displayTitle, displayArtist)
@@ -3256,6 +3624,7 @@ class AudioPlaybackService : Service() {
             generation == metadataGeneration
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         unregisterCarPowerReceiver()
         receiver?.let {
             try {

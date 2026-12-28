@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' as services;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:md3music/core/services/desktop_lyric_service.dart';
 import 'package:md3music/data/models/song.dart';
 import 'package:md3music/data/repositories/history_repository.dart';
+import 'package:md3music/data/repositories/settings_repository.dart';
 import 'package:md3music/modules/player/full_player.dart';
 import 'package:md3music/modules/player/full_player_route.dart';
 import 'package:md3music/modules/player/widgets/cover_switch_pager.dart';
@@ -88,6 +90,9 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    // 播放页 initState 会取 `DesktopLyricService.instance`，其构造器启动的周期
+    // 巡检定时器不参与用例收尾的 pending 检查；走测试专用 API 取消并禁止重启。
+    DesktopLyricService.instance.cancelNativeSyncProbeForTesting();
     _mockPlatformChannels();
     // 本地 API 服务置为启动失败：曲目链接/歌词的兜底请求会立即被拒绝，
     // 不会挂在「等本地服务就绪」的 8s 计时器上（widget 测试里没有 Rust 服务）。
@@ -243,6 +248,116 @@ void main() {
 
       // 横屏左栏的封面槽已接入同一套横向 pager（常驻封面）。
       expect(find.byType(CoverSwitchPager), findsOneWidget);
+
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      player.dispose();
+      kugou.dispose();
+      await tester.runAsync(() => HistoryRepository().flush());
+    }
+  });
+
+  testWidgets('关闭「播放页封面滑动切歌」后：封面横滑不切歌，改为翻页签', (tester) async {
+    final originalSize = tester.view.physicalSize;
+    final originalDpr = tester.view.devicePixelRatio;
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.physicalSize = originalSize;
+      tester.view.devicePixelRatio = originalDpr;
+    });
+
+    // 窄屏 tab 顺序 [播放列表, 封面, 歌词, 评论]：从封面页签（1）滑起。
+    final originalTab = playerTabIndex.value;
+    playerTabIndex.value = 1;
+    addTearDown(() => playerTabIndex.value = originalTab);
+    // 开关走内存镜像（与播放页同一个订阅源），用例结束复位到默认开启。
+    SettingsRepository.coverSwipeSwitchEnabled.value = false;
+    addTearDown(() => SettingsRepository.coverSwipeSwitchEnabled.value = true);
+
+    kugou = KugouProvider(registerDeviceOnStart: false);
+    try {
+      await tester.runAsync(() async {
+        player = PlayerProvider();
+        await player.audioReady.timeout(const Duration(seconds: 10));
+        final load = player.playPlaylist([_song(0), _song(1), _song(2)], 0);
+        await audio.waitForPlaylistLoads(1);
+        await audio.completeSourceLoad(0);
+        await load;
+      });
+
+      await tester.pumpWidget(_host(player, kugou));
+      await tester.pumpAndSettle();
+      expect(find.byType(CoverSwitchPager), findsOneWidget);
+
+      // 在封面方盒正中横滑一大段：手势应穿过摘掉识别器的 pager 落给外层 PageView。
+      await tester.drag(find.byType(CoverSwitchPager), const Offset(-320, 0));
+      await tester.pumpAndSettle();
+
+      // 没切歌（provider 没被推动，封面没换），只翻了页签。
+      expect(player.currentIndex, 0);
+      expect(player.currentSong?.id, 'cover-switch-0');
+      expect(playerTabIndex.value, isNot(1));
+
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      player.dispose();
+      kugou.dispose();
+      await tester.runAsync(() => HistoryRepository().flush());
+    }
+  });
+
+  testWidgets('封面 40° 斜下拖拽不误触切歌，也不切页签', (tester) async {
+    final originalSize = tester.view.physicalSize;
+    final originalDpr = tester.view.devicePixelRatio;
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.physicalSize = originalSize;
+      tester.view.devicePixelRatio = originalDpr;
+    });
+
+    final originalTab = playerTabIndex.value;
+    playerTabIndex.value = 1;
+    addTearDown(() => playerTabIndex.value = originalTab);
+
+    kugou = KugouProvider(registerDeviceOnStart: false);
+    try {
+      await tester.runAsync(() async {
+        player = PlayerProvider();
+        await player.audioReady.timeout(const Duration(seconds: 10));
+        final load = player.playPlaylist([_song(0), _song(1), _song(2)], 0);
+        await audio.waitForPlaylistLoads(1);
+        await audio.completeSourceLoad(0);
+        await load;
+      });
+
+      await tester.pumpWidget(_host(player, kugou));
+      await tester.pumpAndSettle();
+      expect(find.byType(CoverSwitchPager), findsOneWidget);
+      final pagerState = tester.state<CoverSwitchPagerState>(
+        find.byType(CoverSwitchPager),
+      );
+
+      // (-200, +168) ≈ 40° 斜下：超过 30° 归竖向。本 host 是 dockMode
+      // （下拉收起禁用），竖向识别器作为 no-op sink 吞掉手势——既不切歌，
+      // 也不会漏给外层 PageView 把页签切走。
+      await tester.drag(find.byType(CoverSwitchPager), const Offset(-200, 168));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(pagerState.progress, 0);
+      expect(pagerState.hasPendingCommit, isFalse);
+      expect(player.currentIndex, 0);
+      expect(player.currentSong?.id, 'cover-switch-0');
+      expect(playerTabIndex.value, 1);
 
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),

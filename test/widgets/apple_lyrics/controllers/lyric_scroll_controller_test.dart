@@ -61,6 +61,26 @@ void main() {
       controller.dispose();
     });
 
+    test('超长行：targetYForLine 钳到行顶安全上沿（正常行公式不变）', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      // 原公式：anchor=600*0.35=210；行高 h=1000 → raw=-(0+500-210)=-290，行顶=-290<24
+      // 钳制后应为 24 - lineTop = 24
+      final double h = 1000;
+      expect(
+        controller.targetYForLine(0, h),
+        closeTo(LyricLayout.tallLineSafeTopPx, 1e-9),
+      );
+      // 非首行（lineTop=3000）：钳制后 = 24 - 3000 = -2976
+      expect(
+        controller.targetYForLine(0, h, lineTop: 3000),
+        closeTo(LyricLayout.tallLineSafeTopPx - 3000, 1e-9),
+      );
+      // 正常行仍走原公式（Test 3 已覆盖，这里再锁一次零回归）
+      expect(controller.targetYForLine(1, 40), closeTo(150, 1e-9));
+      controller.dispose();
+    });
+
     test('4. setSeekingMode(true) 后弹簧参数为 stiffness=90, damping=15', () {
       final controller = LyricScrollController();
       // 初始默认为 seeking 参数
@@ -487,6 +507,142 @@ void main() {
       );
       expect(controller.posY, closeTo(draggedY, 1e-9),
           reason: '拖动期间不应被快速切行兜底抢回');
+      controller.dispose();
+    });
+
+    test('18. suppressFollow=true 时 setCurrentLine 不夺取滚动位置', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      controller.setCurrentLine(0, isSeeking: false, lineHeight: 40);
+      // 用户手动滚到别处：190 - 80 = 110
+      controller.onUserScroll(-80);
+      expect(controller.posY, closeTo(110, 0.5));
+
+      controller.suppressFollow = true;
+      // 播放推进到下一行：选择模式不跟随（若跟随 target 会变成 150）
+      controller.setCurrentLine(1, isSeeking: false, lineHeight: 40, lineTop: 40);
+      expect(controller.currentTarget, closeTo(110, 0.5));
+
+      // 恢复后仍不立刻夺取（用户滚动后等待回弹的语义不变）
+      controller.suppressFollow = false;
+      controller.setCurrentLine(2, isSeeking: false, lineHeight: 40, lineTop: 80);
+      expect(controller.currentTarget, closeTo(110, 0.5));
+      controller.dispose();
+    });
+
+    test('19. suppressFollow=true 时自动回弹倒计时冻结，恢复后照常回弹', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      controller.setCurrentLine(0, isSeeking: false, lineHeight: 40);
+      controller.onUserScroll(-80);
+      // 松手进入等待回弹状态（不松手 isWaitingForAutoReturn 恒为 false）
+      controller.onUserScrollEnd();
+      controller.suppressFollow = true;
+      // 累计 10s，远超 autoReturnMs；倒计时不推进，永不触发回弹
+      for (int i = 0; i < 100; i++) {
+        controller.tick(0.1);
+      }
+      expect(controller.isWaitingForAutoReturn, isFalse,
+          reason: '抑制期间不算等待回弹，否则视图 Ticker 会满帧空转');
+      expect(controller.isConverged, isTrue,
+          reason: '选择模式画面应静止，满足停 Ticker 判定');
+      expect(controller.currentTarget, closeTo(110, 0.5));
+
+      controller.suppressFollow = false;
+      // 12s > 5s 倒计时 + 弹簧收敛时间
+      for (int i = 0; i < 120; i++) {
+        controller.tick(0.1);
+      }
+      expect(controller.currentTarget, closeTo(190, 0.5),
+          reason: '恢复后倒计时到期，回弹到当前行 targetY');
+      controller.dispose();
+    });
+
+    test('20. returnToCurrentLineNow 立即回弹到当前行', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      controller.setCurrentLine(0, isSeeking: false, lineHeight: 40);
+      controller.onUserScroll(-80);
+      controller.onUserScrollEnd();
+      controller.suppressFollow = true;
+      for (int i = 0; i < 10; i++) {
+        controller.tick(0.1); // 抑制期间倒计时冻结
+      }
+      expect(controller.currentTarget, closeTo(110, 0.5));
+
+      controller.suppressFollow = false;
+      // 不等倒计时：立即回弹到当前行 targetY（= 190）
+      controller.returnToCurrentLineNow();
+      expect(controller.isWaitingForAutoReturn, isFalse,
+          reason: '立即回弹后不再处于等待态');
+      for (int i = 0; i < 120; i++) {
+        controller.tick(0.1);
+      }
+      expect(controller.currentTarget, closeTo(190, 0.5),
+          reason: 'target 立即指向当前行，弹簧平滑滚回');
+      controller.dispose();
+    });
+
+    test('21. suppressFollow 进入冻结当前位置且不被后续切行改写目标', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      controller.setCurrentLine(0, isSeeking: false, lineHeight: 60);
+      for (int i = 0; i < 60; i++) {
+        controller.tick(0.016);
+      }
+      // 滚轮制造一个尚未收敛的旧弹簧目标（模拟长按瞬间还在滚动）
+      controller.onUserWheelScroll(-220);
+      for (int i = 0; i < 4; i++) {
+        controller.tick(0.016);
+      }
+
+      controller.suppressFollow = true;
+      final frozenPos = controller.posY;
+      for (int i = 0; i < 30; i++) {
+        controller.tick(0.016);
+      }
+      expect(controller.posY, closeTo(frozenPos, 1e-6),
+          reason: '选择模式进入后保持当前画面位置，弹簧惯性立即停住');
+      expect(controller.currentTarget, closeTo(frozenPos, 1e-6));
+
+      // 选择期间播放切到下一行：控制器当前行元数据更新，但滚动目标不动
+      controller.setCurrentLine(1, isSeeking: false, lineHeight: 60, lineTop: 60);
+      for (int i = 0; i < 30; i++) {
+        controller.tick(0.016);
+      }
+      expect(controller.currentTarget, closeTo(frozenPos, 1e-6),
+          reason: '选择期目标不得被切行拉走');
+
+      controller.suppressFollow = false;
+      controller.returnToCurrentLineNow();
+      expect(controller.currentTarget,
+          closeTo(controller.targetYForLine(1, 60, lineTop: 60), 0.01),
+          reason: '退出选择后立即回到最新当前行');
+      controller.dispose();
+    });
+
+    test('22. 抑制期边缘自动滚动后退出回弹，不残留 _isUserScrolling 阻断后续跟随', () {
+      final controller = LyricScrollController();
+      controller.setViewportSize(const Size(400, 600));
+      controller.setCurrentLine(0, isSeeking: false, lineHeight: 60);
+      for (int i = 0; i < 60; i++) {
+        controller.tick(0.016);
+      }
+
+      controller.suppressFollow = true;
+      // 长按拖动到视口边缘触发自动滚动：onUserScroll 会把 _isUserScrolling 置 true，
+      // 而长按松手不会走垂直拖拽的 onUserScrollEnd。
+      controller.onUserScroll(-40);
+      controller.suppressFollow = false;
+      controller.returnToCurrentLineNow();
+
+      expect(controller.isUserScrolling, isFalse,
+          reason: '退出选择模式后不得残留用户拖动标记');
+      for (int i = 0; i < 120; i++) {
+        controller.tick(0.016);
+      }
+      expect(controller.posY, closeTo(controller.targetYForLine(0, 60), 0.5),
+          reason: '退出后立即回到当前行');
       controller.dispose();
     });
   });

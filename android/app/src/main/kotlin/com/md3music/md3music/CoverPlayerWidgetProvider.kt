@@ -70,8 +70,32 @@ class CoverPlayerWidgetProvider : AppWidgetProvider() {
             lastColors[key] ?: (defaultColors[key] ?: 0)
 
         /// 全局封面缓存：由 AudioPlaybackService 加载通知封面时写入（400px）。
-        @Volatile
-        var cachedArtwork: Bitmap? = null
+        ///
+        /// 实际存放与持久化都在 [WidgetArtworkState]：本字段只是转发，
+        /// 保证既有调用点（`cachedArtwork = ...`）语义不变。进程重启后
+        /// [resolveArtwork] 会用持久化的 URL 从磁盘缓存把封面取回来。
+        var cachedArtwork: Bitmap?
+            get() = WidgetArtworkState.cachedArtwork
+            set(value) {
+                // 直接赋值（不知道 URL）时只更新内存位图，不覆盖已持久化的 URL。
+                WidgetArtworkState.cachedArtwork = value
+            }
+
+        /// 当前封面来源 URL（持久化值的内存镜像）。
+        var cachedArtUrl: String?
+            get() = WidgetArtworkState.cachedUrl
+            set(value) {
+                WidgetArtworkState.cachedUrl = value
+            }
+
+        /// 供 AudioPlaybackService 写入封面 + 来源 URL（二者成对更新，并持久化 URL）。
+        fun setCachedArtwork(context: Context, bmp: Bitmap?, url: String?) {
+            WidgetArtworkState.setArtwork(context, bmp, url)
+        }
+
+        /** 取当前封面：内存优先，为空（进程刚重启）时用持久化 URL 从磁盘缓存恢复。 */
+        fun resolveArtwork(context: Context): Bitmap? =
+            WidgetArtworkState.resolveArtwork(context)
 
         /** 从 Flutter 侧调用：更新所有已放置的 widget 实例。 */
         fun updateAllWidgets(
@@ -233,8 +257,13 @@ class CoverPlayerWidgetProvider : AppWidgetProvider() {
             lastArtist = artist
             lastPlaying = isPlaying
 
-            val art = cachedArtwork
-            Log.i(TAG, "[diag] updateWidget title=$title artist=$artist isPlaying=$isPlaying artNull=${art == null} artHash=${art?.let { System.identityHashCode(it) }}")
+            val art = resolveArtwork(context)
+            Log.i(TAG, "[diag] updateWidget title=$title artist=$artist isPlaying=$isPlaying artNull=${art == null} artUrl=$cachedArtUrl artHash=${art?.let { System.identityHashCode(it) }}")
+            if (art == null) {
+                // 进程被杀后首次刷新常见：磁盘缓存也取不到（未产生过封面 / 被清理）。
+                // 文本先照常渲染，封面保持占位底，等下一次 play/artwork 广播补全。
+                Log.i(TAG, "[diag] artwork unavailable (url=$cachedArtUrl)")
+            }
             val scrimLight = if (art != null) {
                 ensurePalette(art)
                 scrimIsLight()
@@ -252,10 +281,14 @@ class CoverPlayerWidgetProvider : AppWidgetProvider() {
             if (art != null) {
                 try {
                     val opts = manager.getAppWidgetOptions(appWidgetId)
-                    val viewW = (opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
-                        .takeIf { it > 0 } ?: 147) * density
-                    val viewH = (opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT)
-                        .takeIf { it > 0 } ?: 132) * density
+                    val (boxW, boxH) = coverWidgetBoxDp(
+                        minWidthDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH),
+                        maxWidthDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH),
+                        minHeightDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT),
+                        maxHeightDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT),
+                    )
+                    val viewW = boxW * density
+                    val viewH = boxH * density
                     // 引用指纹判定缓存：切歌后新封面尺寸相同，只比尺寸会误命中旧封面
                     val fingerprint = System.identityHashCode(art) + art.width * 31 + art.height
                     val target = viewW.toInt() * 1000003 + viewH.toInt()
@@ -461,4 +494,33 @@ class CoverPlayerWidgetProvider : AppWidgetProvider() {
         return out
     }
 
+}
+
+/**
+ * 封面小组件预裁盒子的估算宽高（dp，返回 Pair<宽, 高>）。
+ *
+ * 不能「MIN_WIDTH + MAX_HEIGHT」跨轴组合：MIN_WIDTH 是横屏态最小宽（偏小），
+ * MAX_HEIGHT 是竖屏态最大高（偏大），拼出竖长比例后再经 ImageView centerCrop
+ * 会切掉底部圆角与渐变遮罩。同轴取 min/max 均值最接近各桌面（含非正方形格子）
+ * 实际渲染比例；单边缺值时取同轴另一值，均无效再回落元数据标称值（147×132dp）。
+ */
+internal fun coverWidgetBoxDp(
+    minWidthDp: Int,
+    maxWidthDp: Int,
+    minHeightDp: Int,
+    maxHeightDp: Int,
+): Pair<Float, Float> {
+    val widthDp = when {
+        minWidthDp > 0 && maxWidthDp > 0 -> (minWidthDp + maxWidthDp) / 2f
+        minWidthDp > 0 -> minWidthDp.toFloat()
+        maxWidthDp > 0 -> maxWidthDp.toFloat()
+        else -> 147f
+    }
+    val heightDp = when {
+        minHeightDp > 0 && maxHeightDp > 0 -> (minHeightDp + maxHeightDp) / 2f
+        minHeightDp > 0 -> minHeightDp.toFloat()
+        maxHeightDp > 0 -> maxHeightDp.toFloat()
+        else -> 132f
+    }
+    return widthDp to heightDp
 }

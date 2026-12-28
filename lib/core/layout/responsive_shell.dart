@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../providers/tab_config_provider.dart';
 import '../build_flags.dart';
+import '../navigation/back_target_registry.dart';
 import '../platform_capabilities.dart';
 import '../remote/tv_edge_nested_handoff.dart';
 import '../remote/tv_focus_debug.dart';
@@ -28,7 +29,9 @@ class ResponsiveShell extends StatefulWidget {
 
   final List<TabItem> visibleTabs;
   final int selectedIndex;
-  final Widget Function(String) pageBuilder;
+  /// 第二参 activationCount = 该 tab 被切到的次数（issue #279）：壳层递增后
+  /// 传给 `ContentEntrance.replayToken`，让切回已保活的 tab 也重播入场动画。
+  final Widget Function(String, int) pageBuilder;
 
   /// 一级页面退回常驻条时的槽位构造器（按 tab id 生成，null = 不承载常驻条）。
   ///
@@ -90,6 +93,16 @@ class ResponsiveShellState extends State<ResponsiveShell> {
   final Map<String, GlobalKey<NavigatorState>> _detailKeys = {};
   final Set<String> _visited = {};
   final Map<String, _TabRouteDepthObserver> _depths = {};
+
+  /// 各 tab 中央栈 / 详情栈的只读栈顶跟踪，供预测性返回解析器读取。
+  /// 每个 tab 各一个实例（NavigatorObserver 不能被多个 Navigator 共用）。
+  final Map<String, RouteStackObserver> _tabStackObservers = {};
+  final Map<String, RouteStackObserver> _detailStackObservers = {};
+
+  /// 各 tab 被切到的次数（issue #279）：每次切到该 tab 递增，作为
+  /// `ContentEntrance.replayToken` 传入 pageBuilder —— IndexedStack 保活让已
+  /// 访问过的 tab 不再重建，令牌变化才让入场动画在每次切回时重播。
+  final Map<String, int> _activationCounters = {};
 
   /// 每个 Tab 内容栈自己的框架 Hero 控制器（与 [_navKeys] 一一对应）。
   ///
@@ -211,7 +224,7 @@ class ResponsiveShellState extends State<ResponsiveShell> {
   /// tv: 路由级 FocusScope 抢走焦点时交还顶栏。
   ///
   /// 实测（SM-T870，2026-10-21）：切到异步加载的「本地音乐」后约 70ms，
-  /// 主页根路由（`_UpFadeMainRoute`）的 `_ModalScopeState` FocusScope 会成为
+  /// 主页根路由的 `_ModalScopeState` FocusScope 会成为
   /// `primaryFocus`——该路由 `requestFocus` 已是 false，说明这条聚焦来自框架的
   /// 回退而非路由的 requestFocus 路径（Flutter 会把焦点落到当前 route scope）。
   /// 后果：焦点停在 scope 上没有任何红框，左右键从 scope 遍历会跑到顶栏第一层，
@@ -245,6 +258,32 @@ class ResponsiveShellState extends State<ResponsiveShell> {
     }
   }
 
+  /// 丢弃已离开 [ResponsiveShell.visibleTabs] 的 tab 的二级判定状态。
+  ///
+  /// tab 从可见列表里移出时（设置页关掉某个页面的显示开关），它的内层
+  /// Navigator 连同栈底路由一起被卸载；栈底路由的 `isFirst` 依赖
+  /// `Route._navigator != null`，卸载后翻成 false。按 tabId 缓存的
+  /// [_TabRouteDepthObserver] 却活过整轮，`_present` 里留着一堆已死的路由；
+  /// tab 重新加入时复用同一个观察者，[hasPushedRoute] 就把历史路由当成了
+  /// 「push 出来的页面」，于是上报二级、底栏收起——重启应用才恢复
+  /// （Discussion #264，2026-12-02 报告：把「收藏」的显示开关关掉再打开，
+  /// 再点进「收藏」，底栏就不见了）。
+  ///
+  /// 在离开的当下清空，让重新加入的 tab 从一个全新的栈重新积累事实；
+  /// 详情面板独占整宽的残留同样清掉，否则双栏 tab 会带着旧的独占态回来。
+  void _forgetDetachedTabs() {
+    final visible = <String>{for (final tab in widget.visibleTabs) tab.id};
+    final detached = <String>{
+      ..._depths.keys,
+      ..._detailExclusive.keys,
+    }.where((id) => !visible.contains(id)).toList();
+    if (detached.isEmpty) return;
+    for (final id in detached) {
+      _depths[id]?.forgetRoutes();
+      _detailExclusive.remove(id);
+    }
+  }
+
   /// 已上报的「处于二级页」状态，用于去重；以及把通知推迟到帧末的调度标记。
   bool _reportedSecondary = false;
   bool _notifyScheduled = false;
@@ -252,6 +291,11 @@ class ResponsiveShellState extends State<ResponsiveShell> {
   @override
   void didUpdateWidget(covariant ResponsiveShell oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 先丢掉已离开可见列表的 tab 的判定状态，再重算：否则会拿旧观察者里的
+    // 历史路由给新栈定级（见 [_forgetDetachedTabs]）。
+    if (oldWidget.visibleTabs != widget.visibleTabs) {
+      _forgetDetachedTabs();
+    }
     // 切 tab 后「哪个栈算当前栈」变了，但不会有路由事件进来，必须主动重算一次。
     if (oldWidget.selectedIndex != widget.selectedIndex ||
         oldWidget.visibleTabs != widget.visibleTabs) {
@@ -264,6 +308,13 @@ class ResponsiveShellState extends State<ResponsiveShell> {
       if (navFocus != null && TvNavFocusBridge.instance.isNavNode(navFocus)) {
         _scheduleNavFocusRetention(navFocus);
       }
+    }
+    // 切 tab：递增新 tab 的入场重播令牌（见 [_activationCounters]）。
+    if (oldWidget.selectedIndex != widget.selectedIndex) {
+      final index =
+          widget.selectedIndex.clamp(0, widget.visibleTabs.length - 1);
+      final tabId = widget.visibleTabs[index].id;
+      _activationCounters[tabId] = (_activationCounters[tabId] ?? 0) + 1;
     }
   }
 
@@ -639,6 +690,36 @@ class ResponsiveShellState extends State<ResponsiveShell> {
     return _depths[tabs[index].id]?.hasPushedRoute ?? false;
   }
 
+  /// 当前选中 tab 的中央栈 Navigator 与栈顶路由（解析器只读）。
+  NavigatorState? get activeTabNavigator {
+    final tabs = widget.visibleTabs;
+    if (tabs.isEmpty) return null;
+    final index = widget.selectedIndex.clamp(0, tabs.length - 1);
+    return _navKeys[tabs[index].id]?.currentState;
+  }
+
+  Route<dynamic>? get activeTabTopRoute {
+    final tabs = widget.visibleTabs;
+    if (tabs.isEmpty) return null;
+    final index = widget.selectedIndex.clamp(0, tabs.length - 1);
+    return _tabStackObservers[tabs[index].id]?.topRoute;
+  }
+
+  /// 当前选中 tab 的双栏详情栈 Navigator 与栈顶路由（解析器只读）。
+  NavigatorState? get activeDetailNavigator {
+    final tabs = widget.visibleTabs;
+    if (tabs.isEmpty) return null;
+    final index = widget.selectedIndex.clamp(0, tabs.length - 1);
+    return _detailKeys[tabs[index].id]?.currentState;
+  }
+
+  Route<dynamic>? get activeDetailTopRoute {
+    final tabs = widget.visibleTabs;
+    if (tabs.isEmpty) return null;
+    final index = widget.selectedIndex.clamp(0, tabs.length - 1);
+    return _detailStackObservers[tabs[index].id]?.topRoute;
+  }
+
   /// 详情栈先返回，再返回中央栈；交还主布局处理沉浸及双击退出。
   Future<bool> maybePop() async {
     if (widget.visibleTabs.isEmpty) return false;
@@ -767,6 +848,7 @@ class ResponsiveShellState extends State<ResponsiveShell> {
         id,
         () => _TvFocusRecheckObserver(_ensureFocusNotStuck),
       ),
+      _detailStackObservers.putIfAbsent(id, RouteStackObserver.new),
     ];
     return ColoredBox(
       // 壁纸模式沿用透明 Scaffold 底色，不能再用 surface 挡住主列表与详情。
@@ -797,6 +879,7 @@ class ResponsiveShellState extends State<ResponsiveShell> {
             onPageRouteEvent: (route) => _onPageRouteEventForTab(id, route),
           ),
         ),
+        _tabStackObservers.putIfAbsent(id, RouteStackObserver.new),
       ],
       onGenerateRoute: (settings) => MaterialPageRoute<void>(
         settings: settings,
@@ -815,7 +898,12 @@ class ResponsiveShellState extends State<ResponsiveShell> {
         // （[focusActiveTabContent]），不依赖根路由的这次抢焦点。
         requestFocus: !(kTvBuild && settings.name == Navigator.defaultRouteName),
         builder: (_) {
-          final page = widget.pageBuilder(id);
+          final page = widget.pageBuilder(
+            id,
+            // 入场重播令牌（issue #279）：切 tab 时壳层递增，切回已保活的
+            // tab 也重播入场动画。
+            _activationCounters[id] ?? 0,
+          );
           // tv: 双栏 Master-Detail 保留（聚焦即选中的 tab 语义照常生效）。
           // 此前 TV 一度跳过它——但「黑边/内容加载出错」的真因是
           // ime_collapse 的 build 期元素树污染（已修），双栏无罪。
@@ -850,6 +938,7 @@ class ResponsiveShellState extends State<ResponsiveShell> {
             final history = _forwardHistoryFor(id);
             final detailObservers = <NavigatorObserver>[
               if (history != null) ForwardHistoryObserver(history: history),
+              _detailStackObservers.putIfAbsent(id, RouteStackObserver.new),
             ];
             return DesktopTwoPane(
               responsive: true,
@@ -911,7 +1000,7 @@ class ResponsiveShellState extends State<ResponsiveShell> {
     //   内，dpad 收集候选用 nearestScope.traversalDescendants，**取不到
     //   scope 外的兄弟节点**（导航栏），所以 leave 在这里等于死键——实测连按
     //   12 次左键焦点纹丝不动（widget 测试
-    //   test/core/remote/dpad_scope_probe_test.dart 复现同一现象）。改为在
+    //   test/core/remote/tv_nav_focus_bridge_test.dart 复现同一现象）。改为在
     //   边缘停下并经 [TvNavFocusBridge] 把焦点直接交给导航栏节点。
     //   纵向仍需到达导航栏下方的常驻播放条，故只有横向 stop。
     if (kTvBuild) {
@@ -1036,6 +1125,17 @@ class _TabRouteDepthObserver extends NavigatorObserver {
   /// [ResponsiveShellState._scheduleDepthReport]：底栏收起/恢复会当场改变
   /// Tab 栈高度，转场途中改高度会把框架 Hero 的飞行封面拉长）。
   bool get transitionSettling => _inTransition.isNotEmpty;
+
+  /// 清空「在场」与转场跟踪，供 tab 离开可见列表时复位。
+  ///
+  /// 卸载会把栈底路由的 `isFirst` 翻成 false，历史路由在这里已经不能说明任何
+  /// 事实（见 [ResponsiveShellState._forgetDetachedTabs]）。转场里的路由同样
+  /// 已经随子树卸载，其动画不再推进，留着只会让 [transitionSettling] 永远为真，
+  /// 把后续上报卡死。
+  void forgetRoutes() {
+    _present.clear();
+    _inTransition.clear();
+  }
 
   /// 页面路由进出时跟踪其转场，收敛后通知重报。弹层（PopupRoute）不构成页面
   /// 层级、也不参与底栏时机，不跟踪。

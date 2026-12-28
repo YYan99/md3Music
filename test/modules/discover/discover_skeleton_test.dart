@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:md3music/core/glass/glass_mode.dart';
 import 'package:md3music/modules/discover/discover_skeleton.dart';
 import 'package:md3music/widgets/app_animation.dart';
 
@@ -19,13 +20,74 @@ void main() {
           ),
         ),
       ));
-      // 1500ms 一轮：每 16ms 步进推进节拍，跑满一整圈。
+      // 1000ms 一轮：每 16ms 步进推进节拍，跑满一整圈（100×16=1600ms）。
       for (var i = 0; i < 100; i++) {
         await tester.pump(const Duration(milliseconds: 16));
       }
       expect(tester.takeException(), isNull,
           reason: diagonal ? '倾斜扫光扫满一轮不应有异常' : '水平扫光不应有异常');
     }
+  });
+
+  testWidgets('液态玻璃开启时 ShimmerLoading 降频重绘且无异常', (tester) async {
+    // 玻璃宿主每帧全屏抓图 + 模糊，骨架每帧重绘会让捕获指纹失效、拖慢整帧。
+    // 开启玻璃后扫光应降频推进（约 60ms 一拍），但不能抛 stops/轴越界断言。
+    kLiquidGlassEnabled.value = true;
+    addTearDown(() => kLiquidGlassEnabled.value = false);
+    for (final diagonal in [false, true]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 200,
+              child: ShimmerLoading(height: 52, diagonal: diagonal),
+            ),
+          ),
+        ),
+      ));
+      for (var i = 0; i < 100; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+    }
+    expect(tester.takeException(), isNull,
+        reason: '玻璃开启时降频扫光不应有异常');
+  });
+
+  testWidgets('减弱动态效果：骨架静态渲染、扫光不推进', (tester) async {
+    // 与 glass_chrome / prism_ui SkeletonPill 同口径：disableAnimations
+    // 为 true 时不挂共享节拍，扫光停在初始静态底色块。
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: true),
+          child: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 200,
+                child: const ShimmerLoading(height: 52),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.takeException(), isNull);
+
+    CustomPainter? painterOf() => tester.widget<CustomPaint>(
+          find.descendant(
+            of: find.byType(ShimmerLoading),
+            matching: find.byType(CustomPaint),
+          ),
+        ).painter;
+    final first = painterOf();
+    // 跑满两轮（100 拍 × 16ms）：挂节拍的话 painter 每拍重建。
+    for (var i = 0; i < 100; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(painterOf(), same(first),
+        reason: '减弱动效下扫光不推进：painter 实例应保持不变');
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('歌曲行骨架渲染 4 行、无按钮 / 焦点语义', (tester) async {

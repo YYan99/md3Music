@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_dimens.dart';
 import '../../widgets/app_animation.dart';
+import '../../widgets/discover_song_card.dart'
+    show DiscoverCarouselMetrics;
 
 /// 发现页冷启动骨架积木：几何尺寸对齐真实内容，替换时布局抖动最小。
 ///
@@ -62,8 +64,10 @@ class DiscoverSectionFadeSwap extends StatelessWidget {
                   // 用 48dp 空位顶住 trailing「›」（真实内容里是 IconButton）
                   // ——否则骨架标题行比内容矮一截，淡入时整块上下跳。
                   Padding(
+                    // top 必须与 _SectionBlock 标题行一致（xl）：骨架与真实内容
+                    // 走 AnimatedSwitcher 交叉淡入，两边若差 12dp，替换瞬间整块下跳。
                     padding: const EdgeInsets.fromLTRB(
-                      AppSpacing.lg, AppSpacing.md, AppSpacing.lg, AppSpacing.sm,
+                      AppSpacing.lg, AppSpacing.xl, AppSpacing.lg, AppSpacing.sm,
                     ),
                     child: Row(
                       children: [
@@ -89,6 +93,82 @@ class DiscoverSectionFadeSwap extends StatelessWidget {
               ),
             )
           : KeyedSubtree(key: ValueKey('discover-content-$title'), child: content),
+    );
+  }
+}
+
+/// 「center-aligned hero 轮播」骨架（每日推荐 / 刷歌推荐 / 新歌速递用）。
+///
+/// 与内容版同构：两侧窄条 + 居中大卡（大卡占约 5/7 宽，与
+/// DiscoverCarouselMetrics.flexWeights 的 [1,5,1] 对齐）。同构是必须的——
+/// 否则加载→内容的交叉淡入会跳版。
+class DiscoverSongCardsSkeleton extends StatelessWidget {
+  const DiscoverSongCardsSkeleton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    // 宽度取**父容器真实宽度**（LayoutBuilder），不用 MediaQuery：
+    // 发现页在宽屏双栏 / 分屏下可用宽度远小于屏幕宽度，按屏幕宽度算会把
+    // 三块撑出容器（左窄条被裁掉、主卡错位），加载→内容的交叉淡入跳版。
+    return LayoutBuilder(
+      builder: (context, c) {
+        final width = c.maxWidth.isFinite
+            ? c.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        // 与 flexWeights [1,5,1] 同比例：侧卡 1/7、主卡 5/7（各留 4dp 缝）。
+        final sideWidth = (width / 7 - 8).clamp(0.0, double.infinity);
+        final heroWidth = (width * 5 / 7 - 8).clamp(0.0, double.infinity);
+        final sideHeight = DiscoverCarouselMetrics.heroHeight *
+            DiscoverCarouselMetrics.sideCardHeightFactor;
+        const gap = 4.0;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              // 左侧窄条（高度按 sideCardHeightFactor 缩短）
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: gap),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: ShimmerLoading(
+                    width: sideWidth,
+                    height: sideHeight,
+                    radius: 16,
+                    diagonal: true,
+                  ),
+                ),
+              ),
+              // 居中大卡
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: gap),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(24),
+                  child: ShimmerLoading(
+                    width: heroWidth,
+                    height: DiscoverCarouselMetrics.heroHeight,
+                    radius: 24,
+                    diagonal: true,
+                  ),
+                ),
+              ),
+              // 右侧窄条
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: gap),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: ShimmerLoading(
+                    width: sideWidth,
+                    height: sideHeight,
+                    radius: 16,
+                    diagonal: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -147,25 +227,39 @@ class DiscoverSongRowsSkeleton extends StatelessWidget {
 
 /// 2 列「专辑格」骨架（新碟上架区块用）。
 class DiscoverAlbumGridSkeleton extends StatelessWidget {
-  const DiscoverAlbumGridSkeleton({super.key, this.cells = 4});
+  const DiscoverAlbumGridSkeleton({super.key, this.cells = 4, this.columns = 1});
 
   final int cells;
+
+  /// 每行格子数，**必须与实际内容一致**。
+  ///
+  /// 发现页「新碟上架」的内容是 CompactAlbumGrid(columns: 1)，骨架若仍按
+  /// 每行 2 格画，加载态是两行、内容就绪后变四行 —— 交叉淡入的瞬间高度跳变。
+  /// 默认 1 与发现页的现状对齐；其它调用点需要两列时显式传 2。
+  final int columns;
 
   @override
   Widget build(BuildContext context) {
     final rows = <Widget>[];
-    for (var i = 0; i < cells; i += 2) {
+    final perRow = columns < 1 ? 1 : columns;
+    for (var i = 0; i < cells; i += perRow) {
+      final rowCells = <Widget>[];
+      for (var j = 0; j < perRow; j++) {
+        final idx = i + j;
+        if (j > 0) rowCells.add(const Gap(AppSpacing.md));
+        rowCells.add(
+          Expanded(
+            child: idx < cells ? _cell(idx) : const SizedBox.shrink(),
+          ),
+        );
+      }
       rows.add(
         Padding(
           padding: const EdgeInsets.fromLTRB(
               AppSpacing.lg, 0, AppSpacing.lg, AppSpacing.sm),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(child: _cell(i)),
-              const Gap(AppSpacing.md),
-              Expanded(child: i + 1 < cells ? _cell(i + 1) : const SizedBox.shrink()),
-            ],
+            children: rowCells,
           ),
         ),
       );
@@ -185,7 +279,9 @@ class DiscoverAlbumGridSkeleton extends StatelessWidget {
           children: [
             const ShimmerLoading(
                 width: 52, height: 52, radius: 8, diagonal: true),
-            const Gap(10),
+            // 与 CompactAlbumGrid 内容侧的 Gap(AppSpacing.md) 同值，
+            // 否则骨架与内容切换时缩略图到文字的距离会变。
+            const Gap(AppSpacing.md),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

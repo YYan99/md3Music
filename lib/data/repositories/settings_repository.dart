@@ -6,6 +6,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/services/accompany/accompany_source.dart';
+import '../../core/navigation/predictive_back_style.dart';
+import '../../core/services/app_icon_service.dart';
+import '../../core/services/artwork_quality_gate.dart';
 import '../../core/services/audio_service_io.dart';
 import '../../core/services/spectrum_service.dart';
 import '../../core/services/volume_normalization_service.dart';
@@ -37,6 +40,7 @@ class SettingsRepository {
       'ui_display_scale',
       'ui_scale',
       'nav_label_behavior',
+      'rail_width_adjustment',
       'font_source',
       'custom_font_path',
       'custom_text_color',
@@ -52,6 +56,7 @@ class SettingsRepository {
       'use_text_shadow',
       'text_shadow_blur',
       'emphasized_typography',
+      'color_scheme_variant',
       'grid_columns',
       'desktop_sidebar_width',
       'desktop_detail_ratio',
@@ -80,6 +85,7 @@ class SettingsRepository {
         throw StateError('还原设置失败：$key');
       }
     }
+    artwork400OnlyEnabled.value = false;
     if (Platform.isWindows) windowsSettingsResetRevision.value++;
   }
 
@@ -152,6 +158,19 @@ class SettingsRepository {
   /// 播放上报与听歌等级累计（三个服务各自直读 prefs，兜底值需与此保持一致）。
   static const String _keyUploadListeningDuration =
       'settings_upload_listening_duration';
+  /// 「播放历史上传通道」：选酷狗音乐还是酷狗概念版的云端播放历史上传。
+  /// 取值 [playHistoryUploadEditionConcept] / [playHistoryUploadEditionStandard]，
+  /// 缺省或非法值回落到概念版。只影响 PlayHistorySyncService。
+  static const String _keyPlayHistoryUploadEdition =
+      'settings_play_history_upload_edition';
+  static const String playHistoryUploadEditionConcept = 'concept';
+  static const String playHistoryUploadEditionStandard = 'standard';
+  /// 「播放历史读取数据源」（独立于上传通道）：读取走酷狗音乐还是酷狗概念版。
+  /// 取值概念同上传通道，缺省或非法值回落概念版；由播放历史页右上角按钮切换。
+  static const String _keyPlayHistoryReadSource =
+      'settings_play_history_read_source';
+  static const String playHistoryReadSourceConcept = 'concept';
+  static const String playHistoryReadSourceStandard = 'standard';
   // 逐字歌词时间偏移（ms，默认 0；仅在线音乐生效，正值 = 歌词延后显示）
   static const String _keyLyricTimeOffset = 'lyric_time_offset_ms';
   // 伴唱功能开关（默认关闭；关闭时播放页不显示任何伴唱入口）
@@ -164,9 +183,9 @@ class SettingsRepository {
   static const String _keyUpdateReminderEnabled =
       'settings_update_reminder_enabled';
 
-  /// Android 桌面图标是否使用旧版图标（默认关闭，沿用当前图标）。
-  static const String _keyLegacyAppIconEnabled =
-      'settings_legacy_app_icon_enabled';
+  /// Android 桌面图标模式：取值见 [AppIconService.variants]。
+  /// 默认 'modern'。key 沿用旧键名，老用户的开关值按布尔语义迁移。
+  static const String _keyAppIconMode = 'settings_legacy_app_icon_enabled';
 
   /// 上次网络检查的时间戳（ms）。属于记账状态而非用户设置，故不加 settings_ 前缀。
   static const String _keyUpdateLastCheckMs = 'update_last_check_ms';
@@ -220,6 +239,23 @@ class SettingsRepository {
     await prefs.setBool(windowsTwoPaneEnabledPreferenceKey, enabled);
   }
 
+  /// Windows「窗口关闭行为」二选一：true = 缩到状态栏（隐藏窗口到托盘，
+  /// 仍可从托盘菜单退出），false = 直接退出（点关闭按钮即走完整退出序列，
+  /// 与托盘菜单「退出」同一语义）。默认 true：保持升级前行为不变。
+  static const String windowsCloseToTrayPreferenceKey =
+      'settings_windows_close_to_tray';
+
+  /// 是否「缩到状态栏」。未设置时默认 true。
+  Future<bool> getWindowsCloseToTrayEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(windowsCloseToTrayPreferenceKey) ?? true;
+  }
+
+  Future<void> setWindowsCloseToTrayEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(windowsCloseToTrayPreferenceKey, enabled);
+  }
+
   /// 是否启用桌面外壳。未设置时默认 false（不使用新横屏界面）。
   Future<bool> getDesktopModeEnabled() async {
     final prefs = await SharedPreferences.getInstance();
@@ -245,6 +281,53 @@ class SettingsRepository {
   Future<void> setSecondaryPlayerEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(secondaryPlayerEnabledPreferenceKey, enabled);
+  }
+
+  /// 液态玻璃外观总开关。默认关闭；开启后底栏 / 悬浮播放器 /
+  /// 页面按钮改用 iOS 风格玻璃绘制，关闭时界面与原来完全一致。
+  /// Android 手机版与 Windows 桌面版生效（TV 不显示该设置）。
+  static const String _keyLiquidGlassEnabled =
+      'settings_liquid_glass_enabled';
+
+  /// 是否启用液态玻璃外观。未设置时默认关闭。
+  Future<bool> getLiquidGlassEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyLiquidGlassEnabled) ?? false;
+  }
+
+  Future<void> setLiquidGlassEnabled(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyLiquidGlassEnabled, value);
+  }
+
+  /// 液态玻璃绘制质量档：'standard' | 'ultra'，默认标准档。
+  ///
+  /// 与总开关分开存：关闭玻璃后再次开启沿用上次选的档位。
+  static const String _keyLiquidGlassQuality = 'settings_liquid_glass_quality';
+
+  Future<String> getLiquidGlassQuality() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_keyLiquidGlassQuality) ?? 'standard';
+  }
+
+  Future<void> setLiquidGlassQuality(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyLiquidGlassQuality, value);
+  }
+
+  /// 液态玻璃自定义档参数覆盖（JSON 串，见 GlassStyleOverrides.encode）。
+  /// 全量读写；空串 = 无覆盖（与「极致」档一致）。坏数据由 decode 侧逐槽回落。
+  static const String _keyLiquidGlassStyleOverrides =
+      'settings_liquid_glass_style_overrides';
+
+  Future<String> getLiquidGlassStyleOverrides() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_keyLiquidGlassStyleOverrides) ?? '';
+  }
+
+  Future<void> setLiquidGlassStyleOverrides(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyLiquidGlassStyleOverrides, value);
   }
 
   /// 云盘上传「匹配官方曲库」开关（云盘页上传菜单/上传队列面板内切换）。
@@ -281,6 +364,25 @@ class SettingsRepository {
     await prefs.setBool(predictiveBackEnabledPreferenceKey, enabled);
   }
 
+  /// 预测性返回手势跟手动画风格。
+  static const String predictiveBackAnimationPreferenceKey =
+      'settings_predictive_back_animation';
+
+  /// 读取预测性返回动画风格；未设置或未知值回落到经典轻移缩放。
+  Future<PredictiveBackAnimationStyle> getPredictiveBackAnimation() async {
+    final prefs = await SharedPreferences.getInstance();
+    return PredictiveBackAnimationStyle.fromStorage(
+      prefs.getString(predictiveBackAnimationPreferenceKey),
+    );
+  }
+
+  Future<void> setPredictiveBackAnimation(
+    PredictiveBackAnimationStyle style,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(predictiveBackAnimationPreferenceKey, style.name);
+  }
+
   /// 定时关闭「结束后减少待机耗电」开关（定时关闭弹层内切换）。
   /// 默认关闭；开启后定时到点（含「播完当前歌曲」收尾）在停播落盘之后
   /// 停止本地 Rust 服务并结束应用任务，不驻留后台。
@@ -310,6 +412,20 @@ class SettingsRepository {
   Future<void> setPlaylistCoverTransitionEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(playlistCoverTransitionEnabledPreferenceKey, enabled);
+  }
+
+  /// 歌单详情页 A-Z 拖动索引条开关（右侧字母快速滚动条）。默认关闭。
+  static const String playlistAlphabetIndexBarEnabledPreferenceKey =
+      'settings_playlist_alphabet_index_bar_enabled';
+
+  Future<bool> getPlaylistAlphabetIndexBarEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(playlistAlphabetIndexBarEnabledPreferenceKey) ?? false;
+  }
+
+  Future<void> setPlaylistAlphabetIndexBarEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(playlistAlphabetIndexBarEnabledPreferenceKey, enabled);
   }
 
   /// 悬浮播放器的进度指示开关。默认开启（未设置时返回 true）。
@@ -397,6 +513,41 @@ class SettingsRepository {
     await prefs.setBool(navBarScrollCollapsePreferenceKey, enabled);
   }
 
+  /// 底部导航栏与常驻 MiniPlayer 的毛玻璃模糊开关（**默认 false = 关闭**）。
+  ///
+  /// 开启后仅在紧凑布局（底部导航栏形态，非液态玻璃 / 非常驻悬浮播放器 /
+  /// 非桌面外壳 / 非 TV）生效，见 `lib/core/layout/bottom_chrome_frost.dart`。
+  static const String bottomChromeBlurPreferenceKey =
+      'settings_bottom_chrome_blur';
+
+  Future<bool> getBottomChromeBlurEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(bottomChromeBlurPreferenceKey) ?? false;
+  }
+
+  Future<void> setBottomChromeBlurEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(bottomChromeBlurPreferenceKey, enabled);
+  }
+
+  /// 主界面纵向滚动时播放条是否**下沉为悬浮胶囊**。**默认 true（开启）**。
+  ///
+  /// 与 [navBarScrollCollapsePreferenceKey] **互斥**：两者任一为真都会启用导航栏
+  /// 的滚动跟手收起，区别只在播放条是否变形为胶囊（见
+  /// `kMiniPlayerScrollSinkEnabled` 的说明）。
+  static const String miniPlayerScrollSinkPreferenceKey =
+      'settings_miniplayer_scroll_sink';
+
+  Future<bool> getMiniPlayerScrollSinkEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(miniPlayerScrollSinkPreferenceKey) ?? true;
+  }
+
+  Future<void> setMiniPlayerScrollSinkEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(miniPlayerScrollSinkPreferenceKey, enabled);
+  }
+
   /// 悬浮播放器折叠态停靠位（'left' | 'center' | 'right'）。
   /// null = 未设置（调用方按设备形态取默认：手机 center / Pad right）。
   static const String _keySecondaryPlayerDock =
@@ -461,6 +612,24 @@ class SettingsRepository {
   Future<void> setEmphasizedTypographyEnabled(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyEmphasizedTypography, value);
+  }
+
+  /// MD3E 配色风格（`dynamicSchemeVariant`），以枚举下标持久化。
+  ///
+  /// 默认 0 = `tonalSpot`，与 MD3E 改造前的观感逐值一致；变体由用户 opt-in。
+  /// 存下标而非名字：`DynamicSchemeVariant` 是 material_ui 的枚举，
+  /// 名字在跨版本时可能改写，下标 + 越界回落（见 `AppTheme.schemeVariantFromIndex`）
+  /// 更稳；越界只会回落到默认档，不会崩。
+  static const String _keyColorSchemeVariant = 'color_scheme_variant';
+
+  Future<int> getColorSchemeVariantIndex() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_keyColorSchemeVariant) ?? 0;
+  }
+
+  Future<void> setColorSchemeVariantIndex(int index) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_keyColorSchemeVariant, index);
   }
 
   Future<String> getDefaultQuality() async {
@@ -532,15 +701,38 @@ class SettingsRepository {
     await prefs.setBool(_keyUpdateReminderEnabled, enabled);
   }
 
-  /// 是否还原旧版 Android 桌面图标。未设置时沿用当前图标。
-  Future<bool> getLegacyAppIconEnabled() async {
+  /// 当前 Android 桌面图标模式（取值见 [AppIconService.variants]）。
+  /// 未设置时默认 'modern'；读到旧布尔值（true/false）按语义迁移。
+  ///
+  /// 该键历史上存过 bool、现在存 String，必须用无类型的 [SharedPreferences.get]
+  /// 读取：`getString`/`getBool` 内部都是 `as` 强转，同键混用两种类型会抛
+  /// TypeError，进而让整条设置加载中断、重启后图标选择回退成默认值。
+  ///
+  /// 读到白名单外的字符串（旧版本写过的模式名 / 降级安装）时回退默认图标：
+  /// 那个 alias 在当前构建里可能根本不存在，原样返回会让设置页显示一个
+  /// 点不出来的图标名。
+  Future<String> getAppIconMode() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_keyLegacyAppIconEnabled) ?? false;
+    final raw = prefs.get(_keyAppIconMode);
+    if (raw is String) {
+      return AppIconService.isKnownMode(raw) ? raw : AppIconService.defaultMode;
+    }
+    if (raw == true) return 'legacy';
+    return AppIconService.defaultMode;
+  }
+
+  Future<void> setAppIconMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyAppIconMode, mode);
+  }
+
+  /// 是否还原旧版 Android 桌面图标（兼容旧调用方，映射到图标模式）。
+  Future<bool> getLegacyAppIconEnabled() async {
+    return (await getAppIconMode()) == 'legacy';
   }
 
   Future<void> setLegacyAppIconEnabled(bool enabled) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_keyLegacyAppIconEnabled, enabled);
+    await setAppIconMode(enabled ? 'legacy' : 'modern');
   }
 
   /// 上次成功发起 Release 检查的时间戳（ms）；未检查过返回 0。
@@ -793,7 +985,8 @@ class SettingsRepository {
   /// 「听歌数据云同步」总开关，默认开启。
   ///
   /// 语义（2026-10 由「上传听歌时长」扩展）：同时总控
-  /// 1. 云端播放历史上传（PlayHistorySyncService → /playhistory/upload）
+  /// 1. 云端播放历史上传（PlayHistorySyncService → `/playhistory/upload`
+  ///    或概念版 `/youth/playhistory/upload`，由「播放历史上传通道」二选一）
   /// 2. CSCC 真实播放事件上报（ListenReportService → /user/listen/report）
   /// 3. 听歌等级/时长差量上报（ListeningGradeService → /user/grade/info）
   /// 键名沿用旧键不改：显式关闭过的用户升级后保持关闭，未写过的默认开启。
@@ -805,6 +998,44 @@ class SettingsRepository {
   Future<void> setUploadListeningDuration(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyUploadListeningDuration, value);
+  }
+
+  /// 播放历史上传通道：默认概念版；只认已知两值，其余一律回落概念版。
+  Future<String> getPlayHistoryUploadEdition() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_keyPlayHistoryUploadEdition);
+    return raw == playHistoryUploadEditionStandard
+        ? playHistoryUploadEditionStandard
+        : playHistoryUploadEditionConcept;
+  }
+
+  Future<void> setPlayHistoryUploadEdition(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _keyPlayHistoryUploadEdition,
+      value == playHistoryUploadEditionStandard
+          ? playHistoryUploadEditionStandard
+          : playHistoryUploadEditionConcept,
+    );
+  }
+
+  /// 播放历史读取数据源：默认概念版；只认已知两值，其余一律回落概念版。
+  Future<String> getPlayHistoryReadSource() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_keyPlayHistoryReadSource);
+    return raw == playHistoryReadSourceStandard
+        ? playHistoryReadSourceStandard
+        : playHistoryReadSourceConcept;
+  }
+
+  Future<void> setPlayHistoryReadSource(String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _keyPlayHistoryReadSource,
+      value == playHistoryReadSourceStandard
+          ? playHistoryReadSourceStandard
+          : playHistoryReadSourceConcept,
+    );
   }
 
   /// 「听歌统计记录」开关（本地听歌统计入库，默认开启）。
@@ -887,6 +1118,66 @@ class SettingsRepository {
     await prefs.setBool(_keyAccompanyFeatureEnabled, v);
   }
 
+  // ===== 酷狗风格状态栏歌词（实验性 Android 选项）=====
+  Future<bool> getStatusBarOverlayMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool('settings_dl_status_bar_mode') ?? false;
+  }
+
+  Future<void> setStatusBarOverlayMode(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('settings_dl_status_bar_mode', enabled);
+  }
+
+  Future<int> getStatusBarOverlayFontSize() async {
+    final prefs = await SharedPreferences.getInstance();
+    final value = prefs.getInt('settings_dl_status_bar_size') ?? 14;
+    return const [12, 14, 16, 18, 22].contains(value) ? value : 14;
+  }
+
+  Future<void> setStatusBarOverlayFontSize(int size) async {
+    if (!const [12, 14, 16, 18, 22].contains(size)) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('settings_dl_status_bar_size', size);
+  }
+
+  // 竖屏和横屏分别保存的状态栏歌词宽度（占屏幕宽度百分比）。
+  // 默认竖屏 30%，横屏 55%。
+  static const int statusBarWidthMinPercent = 15;
+  static const int statusBarWidthMaxPercent = 90;
+
+  Future<int> getStatusBarPortraitWidthPercent() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getInt('settings_dl_status_bar_portrait_width_pct') ?? 30)
+        .clamp(statusBarWidthMinPercent, statusBarWidthMaxPercent)
+        .toInt();
+  }
+
+  Future<int> getStatusBarLandscapeWidthPercent() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getInt('settings_dl_status_bar_landscape_width_pct') ?? 55)
+        .clamp(statusBarWidthMinPercent, statusBarWidthMaxPercent)
+        .toInt();
+  }
+
+  Future<void> setStatusBarPortraitWidthPercent(int percent) async {
+    if (percent < statusBarWidthMinPercent ||
+        percent > statusBarWidthMaxPercent) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('settings_dl_status_bar_portrait_width_pct', percent);
+  }
+
+  Future<void> setStatusBarLandscapeWidthPercent(int percent) async {
+    if (percent < statusBarWidthMinPercent ||
+        percent > statusBarWidthMaxPercent) {
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('settings_dl_status_bar_landscape_width_pct', percent);
+  }
+
   // ===== 桌面歌词配置 =====
 
   Future<double> getDesktopLyricFontSize() async {
@@ -902,7 +1193,7 @@ class SettingsRepository {
 
   Future<bool> getDesktopLyricDoubleLine() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool('settings_dl_double_line') ?? false;
+    return prefs.getBool('settings_dl_double_line') ?? true;
   }
 
   Future<void> setDesktopLyricDoubleLine(bool v) async {
@@ -912,7 +1203,9 @@ class SettingsRepository {
 
   Future<bool> getDesktopLyricAllowHorizontalMove() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool('settings_dl_allow_horizontal_move') ?? true;
+    // 安卓歌词窗默认居中且只允许纵向拖动；Windows 保留可自由横向摆放。
+    return prefs.getBool('settings_dl_allow_horizontal_move') ??
+        defaultTargetPlatform != TargetPlatform.android;
   }
 
   Future<void> setDesktopLyricAllowHorizontalMove(bool v) async {
@@ -1497,6 +1790,21 @@ class SettingsRepository {
     );
   }
 
+  // ===== 无缝衔接（gapless）=====
+  static const String _keyGaplessEnabled = 'settings_gapless_enabled';
+
+  /// 提前把下一首交给播放器排队，当前曲播完后直接衔接。
+  /// 与“歌曲淡入淡出”互斥，由设置页保证不同时开启。
+  Future<bool> getGaplessEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyGaplessEnabled) ?? false;
+  }
+
+  Future<void> setGaplessEnabled(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyGaplessEnabled, value);
+  }
+
   // ===== 自动混音（AutoMix）=====
   static const String _keyAutomixEnabled = 'settings_automix_enabled';
 
@@ -1943,6 +2251,54 @@ class SettingsRepository {
     await prefs.setString(_keyMusicHapticsScope, value);
   }
 
+  // ===== 播放页封面滑动切歌 =====
+  /// 全屏播放页（MD3 / AM 两套）是否支持「左右滑动封面切歌」，默认开启。
+  ///
+  /// 关闭只摘掉封面上的水平拖动识别器，切歌过渡动画（MD3 封面滑入 / AM 模糊
+  /// 翻面）照旧——按钮路径与自动切歌一个字都不变。手势摘掉后封面区的横滑
+  /// 自然交还外层内容区 PageView（即「在封面上滑」与「在封面外滑」等价，
+  /// 都是翻页签）；横屏左栏封面不在 PageView 里，此时拖动无反应。
+  ///
+  /// 用 ValueNotifier：两个播放页各自订阅它，设置页改完已打开的播放页即时
+  /// 生效，不必重进路由。
+  static final ValueNotifier<bool> coverSwipeSwitchEnabled = ValueNotifier<bool>(
+    true,
+  );
+
+  static const String _keyCoverSwipeSwitch = 'settings_cover_swipe_switch';
+
+  /// 是否启用播放页封面滑动切歌。未设置时默认开启。
+  Future<bool> getCoverSwipeSwitchEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getBool(_keyCoverSwipeSwitch) ?? true;
+    coverSwipeSwitchEnabled.value = v;
+    return v;
+  }
+
+  Future<void> setCoverSwipeSwitchEnabled(bool value) async {
+    coverSwipeSwitchEnabled.value = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyCoverSwipeSwitch, value);
+  }
+
+  // ===== 播放页封面画质 =====
+  static const String _keyReduceArtworkQualityTo400 =
+      'settings_reduce_artwork_quality_400';
+
+  /// 是否把播放页高清封面降为 400x400；默认关闭（ready 后使用 1440 档）。
+  Future<bool> getReduceArtworkQualityTo400Enabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    final value = prefs.getBool(_keyReduceArtworkQualityTo400) ?? false;
+    artwork400OnlyEnabled.value = value;
+    return value;
+  }
+
+  Future<void> setReduceArtworkQualityTo400Enabled(bool value) async {
+    artwork400OnlyEnabled.value = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyReduceArtworkQualityTo400, value);
+  }
+
   // ===== MiniPlayer 滑动切歌 =====
   static const String _keyMiniPlayerSwipeSwitch =
       'settings_mini_player_swipe_switch';
@@ -2137,7 +2493,8 @@ class SettingsRepository {
     await prefs.setBool(_keyIgnoreAudioFocus, value);
   }
 
-  /// 短暂失去音频焦点时的处理策略，默认「保持播放」。
+  /// 短暂失去音频焦点时的处理策略，默认「暂停后恢复」。
+  /// 已显式选过「保持播放」的用户 key 有值（index=0），行为保持不变，无需数据迁移。
   Future<AudioFocusInterruptionMode> getAudioFocusInterruptionMode() async {
     final prefs = await SharedPreferences.getInstance();
     final index = prefs.getInt(_keyAudioFocusInterruptionMode);
@@ -2146,7 +2503,7 @@ class SettingsRepository {
         index < AudioFocusInterruptionMode.values.length) {
       return AudioFocusInterruptionMode.values[index];
     }
-    return AudioFocusInterruptionMode.keepPlaying;
+    return AudioFocusInterruptionMode.pauseAndResume;
   }
 
   Future<void> setAudioFocusInterruptionMode(
@@ -2210,16 +2567,18 @@ class SettingsRepository {
   static const String _keySwipeExitOnTaskRemoved =
       'settings_swipe_exit_on_task_removed';
 
-  /// 「划掉后台自动退出」开关，默认 **开启**。
+  /// 「划掉后台自动退出」开关，默认 **关闭**。
   ///
   /// 开启时，所有 Android 手机从最近任务划掉应用 = 停止播放并退出进程
-  /// （原生 stopWithTask 任务移除监听与 onTaskRemoved 双路径执行，不等系统回收）。
+  /// （原生 stopWithTask 任务移除监听与 onTaskRemoved 双路径执行，不等系统回收）；
+  /// 且原生侧另有「播放中永不退出」闸门，开启开关也不会在出声时杀进程。
   /// 背景：部分 ROM 会在移除任务时立即杀进程，但 offload 硬解仍可能在
   /// 进程死亡后继续输出尾音，因此本开关开启时硬解必须让路给普通 PCM 输出。
+  /// 默认关闭后**不放开**该 offload 约束；尾音问题单独立项验证后再调整。
   /// 关闭后走现状逻辑（划掉不停播，由系统决定是否回收）。
   Future<bool> getSwipeExitOnTaskRemoved() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_keySwipeExitOnTaskRemoved) ?? true;
+    return prefs.getBool(_keySwipeExitOnTaskRemoved) ?? false;
   }
 
   Future<void> setSwipeExitOnTaskRemoved(bool value) async {
@@ -2478,6 +2837,7 @@ class SettingsRepository {
   static const String _keyMcpGroupAppFeatures =
       'settings_mcp_group_app_features';
   static const String _keyMcpRequireConfirm = 'settings_mcp_require_confirm';
+  static const String _keyMcpNotifyOnCall = 'settings_mcp_notify_on_call';
   static const String _keyMcpTokenSecure = 'settings_mcp_token_secure';
   static const FlutterSecureStorage _mcpSecureStorage = FlutterSecureStorage();
 
@@ -2601,5 +2961,55 @@ class SettingsRepository {
   Future<void> setMcpRequireConfirm(bool v) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyMcpRequireConfirm, v);
+  }
+
+  /// MCP 调用结果是否发系统通知（Android 通知栏 / Windows 操作中心），默认 true。
+  Future<bool> getMcpNotifyOnCall() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyMcpNotifyOnCall) ?? true;
+  }
+
+  Future<void> setMcpNotifyOnCall(bool v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyMcpNotifyOnCall, v);
+  }
+
+  // ── 设置搜索「最近查看」 ──────────────────────────────────────────────
+  //
+  // 这是导航历史而非设置项，故键名不带 settings_ 前缀，
+  // 不进 resetAllSettingsToDefaults 的清理白名单（还原设置后仍保留）。
+
+  static const String _keyRecentSettings = 'recent_settings_entries';
+  static const int _maxRecentSettings = 5;
+
+  /// 读取最近查看的设置项，每项为 (label, category, subpage) 三元组。
+  Future<List<(String, String, String)>> loadRecentSettingsEntries() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getStringList(_keyRecentSettings) ?? const <String>[];
+    final result = <(String, String, String)>[];
+    for (final item in raw) {
+      final parts = item.split('\u001f');
+      if (parts.length == 3) {
+        result.add((parts[0], parts[1], parts[2]));
+      }
+    }
+    return result;
+  }
+
+  /// 记录一次最近查看（最多 5 条，去重，最新在前）。
+  Future<void> addRecentSettingsEntry({
+    required String label,
+    required String category,
+    required String subpage,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = '$label\u001f$category\u001f$subpage';
+    final raw = prefs.getStringList(_keyRecentSettings) ?? <String>[];
+    raw.remove(encoded);
+    raw.insert(0, encoded);
+    await prefs.setStringList(
+      _keyRecentSettings,
+      raw.take(_maxRecentSettings).toList(),
+    );
   }
 }

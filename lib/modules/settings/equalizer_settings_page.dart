@@ -1,14 +1,17 @@
 import '../../core/build_flags.dart';
+import '../../core/a11y/a11y_slider.dart';
 import '../../core/layout/page_layout.dart';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
 import 'package:m3e_core/m3e_core.dart';
 
 import '../../core/services/equalizer_service.dart';
 import '../../core/utils/app_haptics.dart';
 import '../../core/utils/app_toast.dart';
+import '../../widgets/glass/glass_controls.dart';
+import '../../widgets/scroll_aware_app_bar.dart';
 
 /// 均衡器设置页：Material Design 3 风格，包含频率响应曲线、预设芯片、垂直频段滑块。
 ///
@@ -40,33 +43,48 @@ class _EqualizerSettingsPageState extends State<EqualizerSettingsPage> {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    // 毛玻璃顶栏（与液态玻璃互斥，共用底栏的毛玻璃开关）：透明栏体 + 模糊
+    // 背景层；均衡器内容顶部让出顶栏高度，滚动内容从模糊栏下穿过。
+    final bool frost = !glassAppBarFloats() && frostAppBarFloats(context);
+    final double topInset = frost ? glassTopContentInset(context) : 0;
+    final List<Widget> actions = [
+      ListenableBuilder(
+        listenable: _eq,
+        builder: (context, _) {
+          final hasNonZero =
+              _eq.bandLevels.any((l) => l != 0) && _eq.enabled;
+          return AppIconButton(
+            icon: const Icon(Icons.restart_alt),
+            tooltip: '重置',
+            onPressed: hasNonZero
+                ? () {
+                    AppHaptics.lightImpact(HapticCategory.control);
+                    _eq.reset();
+                    showToast('已重置所有频段');
+                  }
+                : null,
+          );
+        },
+      ),
+    ];
 
     return Scaffold(
       backgroundColor: colorScheme.surface,
-      appBar: AppBar(
-        title: const Text('均衡器'),
-        centerTitle: true,
-        actions: [
-          ListenableBuilder(
-            listenable: _eq,
-            builder: (context, _) {
-              final hasNonZero =
-                  _eq.bandLevels.any((l) => l != 0) && _eq.enabled;
-              return IconButton(
-                icon: const Icon(Icons.restart_alt),
-                tooltip: '重置',
-                onPressed: hasNonZero
-                    ? () {
-                        AppHaptics.lightImpact(HapticCategory.control);
-                        _eq.reset();
-                        showToast('已重置所有频段');
-                      }
-                    : null,
-              );
-            },
-          ),
-        ],
-      ),
+      extendBodyBehindAppBar: frost,
+      appBar: frost
+          ? glassAppBar(
+              context,
+              leading: glassBackLeading(context),
+              title: const Text('均衡器'),
+              centerTitle: true,
+              actions: actions,
+            )
+          : AppBar(
+              leading: glassBackLeading(context),
+              title: const Text('均衡器'),
+              centerTitle: true,
+              actions: actions,
+            ),
       body: ContentWidth(
         child: kIsWeb
           ? _buildUnsupportedPlatform(colorScheme)
@@ -79,7 +97,7 @@ class _EqualizerSettingsPageState extends State<EqualizerSettingsPage> {
                 if (!_eq.isBound) {
                   return _buildNotBound(colorScheme);
                 }
-                return _buildEqualizerContent(colorScheme);
+                return _buildEqualizerContent(colorScheme, topInset);
               },
               ),
             ),
@@ -181,9 +199,9 @@ class _EqualizerSettingsPageState extends State<EqualizerSettingsPage> {
 
   // ─── 主内容 ───
 
-  Widget _buildEqualizerContent(ColorScheme colorScheme) {
+  Widget _buildEqualizerContent(ColorScheme colorScheme, double topInset) {
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      padding: EdgeInsets.fromLTRB(16, 8 + topInset, 16, 24),
       children: [
         _buildStatusCard(colorScheme),
         const SizedBox(height: 16),
@@ -271,7 +289,7 @@ class _EqualizerSettingsPageState extends State<EqualizerSettingsPage> {
             ),
           ),
           // Switch 开关
-          Switch(
+          AppSwitch(
             value: _eq.enabled,
             onChanged: (value) {
               AppHaptics.tick(HapticCategory.transport);
@@ -483,7 +501,8 @@ class _BandSlider extends StatelessWidget {
               // 吞四方向键困死 D-pad，调值改走预设）
               child: kTvBuild
                   ? ExcludeFocus(
-                      child: M3ESlider(
+                      child: A11ySlider(
+                        semanticLabel: '均衡器频段增益',
                         orientation: Axis.vertical,
                         enabled: !disabled,
                         value: level.toDouble().clamp(
@@ -498,7 +517,8 @@ class _BandSlider extends StatelessWidget {
                         },
                       ),
                     )
-                  : M3ESlider(
+                  : A11ySlider(
+                    semanticLabel: '均衡器频段增益',
                       orientation: Axis.vertical,
                       enabled: !disabled,
                       value: level.toDouble().clamp(

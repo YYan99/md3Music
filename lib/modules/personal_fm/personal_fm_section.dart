@@ -1,5 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:material_ui/material_ui.dart' hide RoundedPolygon, CornerRounding;
+
+import '../../core/theme/app_dimens.dart';
 import 'package:m3e_core/m3e_core.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +12,7 @@ import '../../providers/favorites_provider.dart';
 import '../../providers/kugou_provider.dart';
 import '../../providers/player_provider.dart';
 import '../../services/kugou_api/kugou_models.dart';
+import '../discover/discover_card_shape.dart';
 import '_fm_refill.dart';
 import 'personal_fm_core.dart';
 
@@ -50,7 +53,23 @@ Color _onDrawerColor(ColorScheme cs) => cs.onSecondaryContainer;
 /// 档位是 4 个具名预设。起播后同样是无限电台，补货由 [FmRefill] 负责——它不挂在
 /// 本区块上，切走发现页也照样续播。
 class PersonalFmSection extends StatefulWidget {
-  const PersonalFmSection({super.key});
+  const PersonalFmSection({
+    super.key,
+    this.coverShape = DiscoverCardShape.rounded,
+    this.coverRotation = 0,
+    this.horizontalInset = 16,
+  });
+
+  /// 歌曲封面外形（发现页「私人 FM → 歌曲封面外形」设置）；默认圆角。
+  /// 只影响卡片内的当前封面与接下来几张封面，卡片容器仍是圆角。
+  final DiscoverCardShape coverShape;
+
+  /// 歌曲封面外形的旋转角度（0/90/180/270，顺时针）；内容不旋转。
+  final int coverRotation;
+
+  /// 区块自带左右内边距。独立使用保持 16；发现页整行槽位已带 16dp 页边距，
+  /// 安卓端传 0 让 FM 卡片与四个矩形网格总宽度对齐。
+  final double horizontalInset;
 
   @override
   State<PersonalFmSection> createState() => _PersonalFmSectionState();
@@ -371,7 +390,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
 
   Widget _buildLoginPrompt(ColorScheme cs, TextTheme textTheme) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: EdgeInsets.symmetric(horizontal: widget.horizontalInset),
       child: Material(
         color: _containerColor(cs),
         borderRadius: BorderRadius.circular(_kCardRadius),
@@ -440,7 +459,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     bool isPlaying,
   ) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: EdgeInsets.symmetric(horizontal: widget.horizontalInset),
       child: Material(
         color: _drawerColor(cs),
         borderRadius: BorderRadius.circular(_kCardRadius),
@@ -579,6 +598,55 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     List<KugouSongDetail> nextTracks,
     bool isPlaying,
   ) {
+    // 空态走独立分支：原实现复用正常态布局、只替换文案，于是留下一个
+    // 112dp 的封面空位 + 横跨整行的单行小字——最大容器配最小字，且
+    // 宽屏下右栏被 Spacer 推到边缘，中间一大片真空。空态给紧凑横条：
+    // 图标 + 文案 + 主按钮，高度约 64，与相邻区块的密度匹配。
+    if (currentTrack == null) {
+      return Row(
+        children: [
+          Icon(
+            Icons.radio,
+            size: 32,
+            color: cs.onSecondaryContainer.withValues(alpha: 0.7),
+          ),
+          const Gap(AppSpacing.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '点播放，开启你的电台',
+                  style: textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const Gap(AppSpacing.xxs),
+                Text(
+                  '根据你的口味持续推荐',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          const Gap(AppSpacing.md),
+          _buildPlayButton(cs, currentTrack, isPlaying),
+          const Gap(AppSpacing.sm),
+          // 档位按钮在空态下仍然要有：它是「换一个电台」的入口，
+          // 空态时恰恰最需要它（测试 personal_fm_section_test.dart:750
+          // 也断言了该 tooltip 必须在场）。
+          _buildStationButton(cs),
+        ],
+      );
+    }
     return Stack(
       children: [
         Row(
@@ -599,7 +667,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Text(
-                              currentTrack?.songName ?? '点播放，开启你的电台',
+                              currentTrack.songName,
                               style: textTheme.titleSmall?.copyWith(
                                 fontWeight: FontWeight.w600,
                                 color: cs.onSurface,
@@ -607,11 +675,10 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            if (currentTrack?.artistName?.isNotEmpty ??
-                                false) ...[
+                            if (currentTrack.artistName?.isNotEmpty ?? false) ...[
                               const SizedBox(height: 3),
                               Text(
-                                currentTrack!.artistName!,
+                              currentTrack.artistName!,
                                 style: textTheme.bodySmall?.copyWith(
                                   color: cs.onSurfaceVariant,
                                 ),
@@ -679,8 +746,10 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
   }
 
   Widget _buildCurrentCover(ColorScheme cs, KugouSongDetail? currentTrack) {
-    final cover = ClipRRect(
-      borderRadius: BorderRadius.circular(_kCoverRadius),
+    final cover = discoverCardClip(
+      shape: widget.coverShape,
+      radius: _kCoverRadius,
+      rotation: widget.coverRotation,
       child: SizedBox(
         width: _kCoverSize,
         height: _kCoverSize,
@@ -792,8 +861,10 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
 
   Widget _buildNextCover(ColorScheme cs, KugouSongDetail track) {
     return _buildTappableCover(
-      cover: ClipRRect(
-        borderRadius: BorderRadius.circular(_kNextCoverRadius),
+      cover: discoverCardClip(
+        shape: widget.coverShape,
+        radius: _kNextCoverRadius,
+        rotation: widget.coverRotation,
         child: SizedBox(
           width: _kNextCoverSize,
           height: _kNextCoverSize,
@@ -827,7 +898,8 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
               Positioned.fill(
                 child: Material(
                   color: Colors.transparent,
-                  borderRadius: BorderRadius.circular(radius),
+                  shape: discoverShapeRippleShape(widget.coverShape, radius,
+                      rotation: widget.coverRotation),
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(onTap: onTap),
                 ),
